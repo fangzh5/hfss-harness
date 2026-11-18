@@ -24,7 +24,7 @@ try:
     from .result_records import pareto_front_for_json
     from .adapters import CSVAdapter, HFSSAdapter
     from .adapters.base import SimulatorAdapter
-    from .algorithms import BOOptimizer, CMAESOptimizer, DEOptimizer, NSGA2Optimizer, PSOOptimizer, SurrogateOptimizer
+    from .algorithms import BOOptimizer, CMAESOptimizer, DEOptimizer, NSGA2Optimizer, PSOOptimizer
     from .algorithms.bo import DuplicateCandidateExhausted
     from .config_io import load_config, save_config_snapshot
     from .core import FitnessCalculator, FitnessResult, ParameterManager
@@ -43,7 +43,7 @@ try:
     )
     from .sweep import run_hfss_sweep
     from .validation import run_val_cases
-    from .task_config import normalize_task_type, validate_task_config, resolve_evaluation_mode
+    from .task_config import normalize_task_type, validate_task_config, resolve_evaluation_mode, resolve_algorithm_method
 except ImportError:  # pragma: no cover
     from run_deadline import parse_deadline, budget_exhausted
     from metrics import collect_optional_metrics as _shared_collect_optional_metrics
@@ -54,7 +54,7 @@ except ImportError:  # pragma: no cover
     from result_records import pareto_front_for_json
     from adapters import CSVAdapter, HFSSAdapter
     from adapters.base import SimulatorAdapter
-    from algorithms import BOOptimizer, CMAESOptimizer, DEOptimizer, NSGA2Optimizer, PSOOptimizer, SurrogateOptimizer
+    from algorithms import BOOptimizer, CMAESOptimizer, DEOptimizer, NSGA2Optimizer, PSOOptimizer
     from algorithms.bo import DuplicateCandidateExhausted
     from config_io import load_config, save_config_snapshot
     from core import FitnessCalculator, FitnessResult, ParameterManager
@@ -73,7 +73,7 @@ except ImportError:  # pragma: no cover
     )
     from sweep import run_hfss_sweep
     from validation import run_val_cases
-    from task_config import normalize_task_type, validate_task_config, resolve_evaluation_mode
+    from task_config import normalize_task_type, validate_task_config, resolve_evaluation_mode, resolve_algorithm_method
 
 try:
     from dashboard.state_bridge import DashboardStateWriter
@@ -144,7 +144,7 @@ def create_adapter(config: dict, opt_config: dict = None, task_name: str = None)
 def create_algorithm(config: dict, param_mgr: ParameterManager):
     """Create the optimization algorithm."""
     algo_config = config.get("algorithm", {})
-    method = str(algo_config.get("method", "de")).lower()
+    method = resolve_algorithm_method(algo_config)
     opt_config = config.get("optimization", {})
     seed_initial_point = _should_seed_initial_point(opt_config)
     continuous_search = _use_continuous_search(method, opt_config)
@@ -226,18 +226,6 @@ def create_algorithm(config: dict, param_mgr: ParameterManager):
             _inject_initial_point(algorithm, initial_point, param_mgr, continuous_search=continuous_search)
         return algorithm
 
-    if method == "surrogate":
-        algorithm = SurrogateOptimizer(
-            bounds=bounds,
-            base_algorithm=algo_config.get("base_algorithm", "de"),
-            n_initial=algo_config.get("n_initial", 30),
-            n_candidates=algo_config.get("n_candidates", 20),
-            step_size=step_size,
-        )
-        if seed_initial_point:
-            _inject_initial_point(algorithm, initial_point, param_mgr)
-        return algorithm
-
     if method == "bo":
         algorithm = BOOptimizer(
             bounds=bounds,
@@ -259,6 +247,7 @@ def create_algorithm(config: dict, param_mgr: ParameterManager):
             bounds=bounds,
             initial_point=initial_point,
             mode=algo_config.get("mode", "local"),
+            seed_initial_point=seed_initial_point,
             sigma0=advanced.get("sigma0"),
             seed=advanced.get("seed"),
         )
@@ -1720,7 +1709,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
             print(f"\n{exc}")
             termination_reason = "duplicate_retries"
             break
-        if seed_point is not None and effective_iteration == 1:
+        if seed_point is not None and effective_iteration == 1 and algo_method != "cmaes":
             candidates = np.asarray(candidates, dtype=float)
             if candidates.ndim == 1:
                 candidates = candidates[np.newaxis, :]

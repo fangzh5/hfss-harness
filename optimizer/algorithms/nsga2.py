@@ -263,11 +263,7 @@ class NSGA2Optimizer(OptimizationAlgorithm):
     def _update_pareto_front(self, selected_records: list) -> None:
         front_indices = np.where((self.ranks == 0) & self.valid_individuals)[0]
         self.pareto_indices = front_indices
-        self.pareto_front = []
-        for idx in front_indices:
-            record = selected_records[idx]
-            self.pareto_front.append(self._front_record(record))
-
+        self.pareto_front = self._front_records(selected_records[idx] for idx in front_indices)
         self.last_front_updated = len(self.pareto_front) > 0
         self._update_representative_best(selected_records)
 
@@ -281,6 +277,17 @@ class NSGA2Optimizer(OptimizationAlgorithm):
             "crowding_distance": float(getattr(record, "crowding_distance", 0.0)),
             "source_sim_id": getattr(record, "source_sim_id", None),
         }
+
+    @classmethod
+    def _front_records(cls, records):
+        """Publish each evaluated solution once even when offspring reuse a cached solve."""
+        front = {}
+        for record in records:
+            row = cls._front_record(record)
+            key = (row["source_sim_id"], tuple(row["params"]), tuple(row["objectives"]), row["constraint_violation"])
+            if key not in front or row["crowding_distance"] > front[key]["crowding_distance"]:
+                front[key] = row
+        return list(front.values())
 
     def finalize_partial_batch(self, fitness_results: List) -> None:
         """Publish valid observations when stopping, without pretending to tell a full generation.
@@ -301,7 +308,7 @@ class NSGA2Optimizer(OptimizationAlgorithm):
                 records[index].rank = rank
                 records[index].crowding_distance = float(distances[local_idx])
         previous_front = self.pareto_front
-        self.pareto_front = [self._front_record(records[index]) for index in fronts[0]]
+        self.pareto_front = self._front_records(records[index] for index in fronts[0])
         self.last_front_updated = previous_front != self.pareto_front
         self._update_representative_best(records)
 

@@ -213,6 +213,17 @@ def test_surrogate_ei_generates_a_finite_candidate_after_training():
     assert point.shape == (1,) and np.isfinite(point).all() and 0 <= point[0] <= 1
 
 
+def test_nsga_cached_front_entry_is_published_once_across_batches():
+    algorithm = NSGA2Optimizer([(0, 1)], pop_size=4)
+    batch = [result([0.2], i) for i in range(4)]
+    for record in batch:
+        record.source_sim_id = 1
+    algorithm.update(batch)
+    assert len(algorithm.get_pareto_front()) == 1
+    algorithm.finalize_partial_batch(batch[:1])
+    assert [row["source_sim_id"] for row in algorithm.get_pareto_front()] == [1]
+
+
 def test_nsga_partial_stop_selects_only_evaluated_valid_points_without_updating_population():
     algorithm = NSGA2Optimizer([(0, 1)], pop_size=4)
     population = algorithm.population.copy()

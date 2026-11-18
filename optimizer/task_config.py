@@ -14,6 +14,21 @@ class TaskConfigError(ValueError):
     """Raised when a config does not match the selected task type."""
 
 
+def resolve_algorithm_method(algorithm: dict[str, Any]) -> str:
+    """Resolve an opt method for both configuration validation and construction."""
+    if not isinstance(algorithm, dict):
+        raise TaskConfigError("algorithm must be an object")
+    method = str(algorithm.get("method", "de")).lower()
+    if method == "surrogate":
+        raise TaskConfigError(
+            "algorithm.method 'surrogate' has been removed. Choose 'bo' for Bayesian "
+            "optimization or select 'de' or 'pso' for direct population search."
+        )
+    if method not in {"de", "pso", "bo", "cmaes", "nsga2"}:
+        raise TaskConfigError(f"Unsupported algorithm: {method}")
+    return method
+
+
 def normalize_task_type(config: dict[str, Any]) -> str:
     """Return the normalized task type."""
     task_type = str(config.get("task_type", "opt")).strip().lower()
@@ -125,6 +140,7 @@ def validate_task_config(config: dict[str, Any]) -> str:
 
     if task_type == "opt":
         _require_fields(config, ["parameters", "target", "algorithm"], task_type)
+        resolve_algorithm_method(config["algorithm"])
         _reject_readonly_flags(config, task_type)
         opt = config.get("optimization", {})
         if not isinstance(opt, dict):

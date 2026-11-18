@@ -23,13 +23,16 @@ class Evaluator:
         return FitnessResult(cost=cost, objectives=[cost, cost * 2], valid=cost >= 5)
 
 
-@pytest.mark.parametrize("method", ["de", "pso", "bo", "surrogate", "nsga2", "cmaes"])
+@pytest.mark.parametrize("method", [None, "de", "pso", "bo", "nsga2", "cmaes"])
 def test_every_algorithm_restarts_with_current_scores(method, monkeypatch):
     monkeypatch.setattr(cmaes, "_load_cma", lambda: SimpleNamespace(CMAEvolutionStrategy=Strategy))
-    config = {"algorithm": {"method": method, "population_size": 4, "n_candidates": 4},
+    config = {"algorithm": {"method": method, "population_size": 4},
               "parameters": [{"name": "x", "unit": "mm", "min": 0, "max": 1, "resolution": 0.01},
                              {"name": "y", "unit": "mm", "min": 0, "max": 1, "resolution": 0.01}],
               "target": {}, "optimization": {"initial_point": [0.1, 0.1]}}
+    if method is None:
+        del config["algorithm"]["method"]
+        method = "de"
     mgr = ParameterManager(config["parameters"])
     adapter = SimpleNamespace(config={"param_names": ["x", "y"], "param_units": ["mm", "mm"]})
     old = task_runner.create_algorithm(config, mgr)
@@ -57,7 +60,7 @@ def test_every_algorithm_restarts_with_current_scores(method, monkeypatch):
     assert fresh is not old and count == 4
     assert best.cost == 6
     np.testing.assert_allclose(best.params, [0.4, 0.4])
-    if method in {"bo", "surrogate"}:
+    if method == "bo":
         np.testing.assert_allclose(fresh.y_train, [9, 8, 7, 6])
     if method == "de":
         assert fresh.fitness.tolist() == [6, 8, 7, 6]

@@ -66,6 +66,9 @@ configs/**
 !configs/template_bo.json
 !configs/template_cmaes.json
 !configs/example_patch_opt.json
+!configs/example_patch_sweep.json
+!configs/example_patch_bo.json
+!configs/example_patch_val.json
 
 # Public documentation
 docs/**

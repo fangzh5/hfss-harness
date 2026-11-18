@@ -4,11 +4,16 @@ import copy
 
 import numpy as np
 
+if __package__:
+    from .task_config import resolve_algorithm_method
+else:
+    from task_config import resolve_algorithm_method
+
 
 def restart_stage(config, param_mgr, calculator, previous, raw_cache, adapter, *, factory, cache_key):
     """Rescore raw observations and construct a fresh algorithm for this stage.
 
-    DE/PSO retain physical positions, never their old costs. BO/Surrogate retrain
+    DE/PSO retain physical positions, never their old costs. BO retrains
     on current scores. NSGA-II rebuilds dominance from current objective vectors.
     CMA-ES deliberately restarts its covariance at the new representative point.
     """
@@ -31,7 +36,7 @@ def restart_stage(config, param_mgr, calculator, previous, raw_cache, adapter, *
     options.pop("seed_point", None)
     options["seed_initial_point"] = best is not None
     fresh = factory(fresh_config, param_mgr)
-    method = str(config["algorithm"]["method"]).lower()
+    method = resolve_algorithm_method(config["algorithm"])
 
     def score(position):
         return rescored.get(cache_key(position, param_mgr, adapter))
@@ -56,12 +61,6 @@ def restart_stage(config, param_mgr, calculator, previous, raw_cache, adapter, *
     elif method == "bo" and results:
         fresh.preload_history(np.array([item.params for item in results]),
                               np.array([item.cost for item in results]))
-    elif method == "surrogate" and results:
-        fresh.add_training_data(np.array([item.params for item in results]),
-                                np.array([item.cost for item in results]))
-        fresh.train_surrogate()
-        fresh.base_opt.best_params = best.params.copy()
-        fresh.base_opt.best_cost = best.cost
     elif method == "nsga2":
         if len(results) >= fresh.pop_size:
             fresh._select_next_generation(

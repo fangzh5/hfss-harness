@@ -4,9 +4,17 @@
 
 仓库内包含一个示例工程文件：`hfss/patch.aedt`，版本为 AEDT 2023 R2（2023.2）。实际运行需要本机准备可用的 AEDT/HFSS 环境和授权；仓库不包含 Ansys 软件、许可证、求解缓存或加工输出。
 
+**第一次使用**：先完成[安装与依赖](#安装与依赖)，再在工作目录运行一次 patch 单点验证。
+
+```powershell
+uv run python -m optimizer.cli configs/example_patch_val.json
+```
+
+通过 wheel 安装时，把命令开头的 `uv run python` 换成 `python`。运行结束后，打开 `runs/example_patch_val/<时间戳>/val_report.md` 查看验证报告，或用 `val_results.csv` 查看各项指标。要比较不同尺寸的结果，可接着运行[三点扫参示例](configs/example_patch_sweep.json)。
+
 ## 版本说明
 
-- 当前版本：`0.2.0`，Alpha。
+- 当前版本：`0.2.0`。
 - 0.2.0 统一了优化、扫参和验证的案例执行流程，并新增沿指定线条自动布置过孔、从 AEDT 工程导出 Gerber，以及根据 Gerber、Drill 和叠层信息重建 AEDT 模型等 skills。
 - 从旧版升级时，建议保留旧配置和运行目录；字段变化及支持范围见[0.2.0 迁移说明](docs/migration-0.2.0.md)，版本变化见[更新日志](CHANGELOG.md)。
 
@@ -112,6 +120,14 @@ uv run python -m optimizer.cli configs/template_sweep.json
 # 从已知达标点开始的 CMA-ES 链路示例
 uv run python -m optimizer.cli configs/example_patch_opt.json
 ```
+
+同一份 `hfss/patch.aedt` 还配有三个可直接运行的示例。把上面命令中的配置文件替换为下表中的路径即可。
+
+| 配置 | 用途 |
+|---|---|
+| `configs/example_patch_val.json` | 按给定的几何参数求解一个案例，检查 59–61 GHz 的 S11。 |
+| `configs/example_patch_sweep.json` | 固定 `patch_y=1.50 mm`，依次计算 `patch_x=1.08、1.11、1.14 mm`。 |
+| `configs/example_patch_bo.json` | 在指定尺寸范围内运行贝叶斯优化，最多求解 4 个搜索点。需要安装 `bo` 可选依赖。 |
 
 单点验证会检查 59–61 GHz 的 S11；结果有效但未达到 −10 dB，也属于正常的验证结果。优化示例初始点为 `patch_x=1.12 mm`、`patch_y=1.51 mm`，已在本版测试环境达到采样频带目标，并启用 `stop_on_target`，因此可能很快结束。它用于验证运行、评价和 best 保存链路，不代表一次新的搜索过程或所有环境都能复现相同数值。
 

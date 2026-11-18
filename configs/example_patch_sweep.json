@@ -1,0 +1,64 @@
+{
+  "name": "example_patch_sweep",
+  "task_type": "sweep",
+  "optimization": {
+    "work_dir": "../temp",
+    "save_best_on_exit": false,
+    "keep_working_copy": false
+  },
+  "launch": {
+    "dashboard": true,
+    "dashboard_browser": true,
+    "silent": false,
+    "dashboard_port": 8765
+  },
+  "study": {
+    "mode": "oat",
+    "max_cases": 3,
+    "freq_band": [
+      59,
+      61
+    ],
+    "s11_threshold": -10,
+    "variables": [
+      {
+        "name": "patch_x",
+        "start": 1.08,
+        "stop": 1.14,
+        "step": 0.03
+      }
+    ],
+    "baseline_parameters": {
+      "patch_y": 1.5
+    }
+  },
+  "simulator": {
+    "hfss": {
+      "project_path": "../hfss/patch.aedt",
+      "design_name": "base",
+      "setup_name": "Setup1",
+      "sweep_name": "Sweep",
+      "new_desktop": true,
+      "non_graphical": true,
+      "close_projects": true,
+      "close_desktop": true,
+      "results": {
+        "s11": "dB(S(1,1))",
+        "freq_unit": "GHz"
+      },
+      "aedt_version": "2023.2",
+      "use_grpc_api": false,
+      "expected_freq_band": [
+        55,
+        65
+      ],
+      "min_band_points": 41
+    }
+  },
+  "output": {
+    "save_data": true,
+    "raw_data_format": "jsonl",
+    "output_dir": "../runs",
+    "plot_s11": true
+  }
+}

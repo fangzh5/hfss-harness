@@ -25,6 +25,7 @@ class CMAESOptimizer(OptimizationAlgorithm):
         mode: str = "local",
         sigma0=None,
         seed=None,
+        seed_initial_point: bool = False,
     ):
         normalized_mode = str(mode).strip().lower()
         if normalized_mode not in {"local", "global"}:
@@ -44,6 +45,7 @@ class CMAESOptimizer(OptimizationAlgorithm):
         self._highs = self._bounds_array[:, 1]
         self._spans = self._highs - self._lows
 
+        self._inject_first_point = seed_initial_point and initial_point is not None
         if initial_point is None:
             initial_point = self._lows + 0.5 * self._spans
         initial_point = self._validate_vector(initial_point, "initial_point")
@@ -102,6 +104,10 @@ class CMAESOptimizer(OptimizationAlgorithm):
     def suggest_population(self) -> np.ndarray:
         if self._asked_batch is not None:
             raise RuntimeError("CMA-ES already has a pending evaluation batch.")
+        if self._inject_first_point:
+            # Inject the initial genotype before ask so tell credits the evaluated seed.
+            self._strategy.inject([self._strategy.mean.copy()], force=True)
+            self._inject_first_point = False
         asked = self._strategy.ask()
         self._asked_batch = np.asarray(asked, dtype=float).copy()
         return self.to_physical(self._asked_batch)

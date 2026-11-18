@@ -39,6 +39,20 @@ def test_hfss_requires_optimization_fields():
         validate_task_config(config)
 
 
+def test_removed_surrogate_method_rejected_before_adapter_creation(monkeypatch):
+    from optimizer import task_runner
+
+    def unexpected_adapter(*args, **kwargs):
+        pytest.fail("A removed algorithm must be rejected before connecting to HFSS")
+
+    monkeypatch.setattr(task_runner, "create_adapter", unexpected_adapter)
+    config = {"task_type": "opt", "parameters": [], "target": {}, "algorithm": {"method": "Surrogate"}}
+    with pytest.raises(ValueError, match="surrogate.*removed"):
+        task_runner.run_task(config)
+    with pytest.raises(ValueError, match="surrogate.*removed"):
+        task_runner.create_algorithm(config, None)
+
+
 def test_opt_rejects_readonly_flags():
     config = {
         "task_type": "opt",

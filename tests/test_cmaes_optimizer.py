@@ -63,6 +63,24 @@ def test_constructor_uses_center_local_sigma_and_quiet_bounded_options(fake_cma)
     assert optimizer.name == "CMA-ES"
 
 
+@pytest.mark.parametrize("point", [[1.11, 1.50], [0.90, 1.65]])
+def test_configured_seed_is_in_first_asked_batch(point):
+    pytest.importorskip("cma")
+    from optimizer.core import ParameterManager
+    from optimizer.task_runner import create_algorithm
+
+    mgr = ParameterManager([{"name": name, "min": lo, "max": hi, "resolution": 0.01}
+                            for name, lo, hi in [("x", 0.9, 1.5), ("y", 1.3, 1.65)]])
+    config = {"algorithm": {"method": "cmaes", "advanced": {"seed": 42}},
+              "optimization": {"initial_point": point, "seed_initial_point": True}}
+    algorithm = create_algorithm(config, mgr)
+    batch = algorithm.suggest_population()
+    np.testing.assert_allclose(batch[0], point, atol=1e-10)
+    algorithm.update([SimpleNamespace(individual_idx=i, params=p, cost=float(i))
+                      for i, p in enumerate(batch)])
+    assert not np.allclose(algorithm.suggest_population()[0], point)
+
+
 def test_failed_cases_complete_tell_without_becoming_best(fake_cma):
     optimizer = CMAESOptimizer([(0, 1), (0, 1)])
     points = optimizer.suggest_population()
