@@ -8,6 +8,36 @@ import numpy as np
 import math
 
 
+# Numeric fields shared by the optimizer CSV writer and dashboard replay.
+COST_COLUMNS = (
+    "violation_cost",
+    "bandwidth_cost",
+    "coverage_cost",
+    "depth_bonus",
+    "geometry_penalty",
+    "s12_cost",
+    "gain_cost",
+    "constraint_penalty",
+)
+RAW_METRIC_COLUMNS = (
+    "violation_raw",
+    "bandwidth_gap_raw",
+    "coverage_gap_raw",
+    "depth_raw",
+    "s12_violation_raw",
+    "gain_violation_raw",
+    "geometry_raw",
+    "constraint_raw",
+)
+ADAPTIVE_COLUMNS = (
+    "adaptive_violation",
+    "adaptive_bandwidth",
+    "adaptive_coverage",
+    "adaptive_s12",
+    "adaptive_gain",
+)
+
+
 def pareto_front_for_json(front):
     """Preserve NSGA boundary meaning without non-standard JSON Infinity."""
     rows = []

@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import matplotlib.pyplot as plt
 
 try:
     from .core import build_step_sweep_values, summarize_sparameter_band, FitnessCalculator
@@ -16,6 +15,8 @@ try:
     from .case_executor import CaseExecutor, CaseJournal, finish_journal
     from .run_deadline import parse_deadline
     from .tracking_port import TrackingPort
+    from .plots import finish_plot, plot_figure
+    from .reporting import sweep_markdown
     from .dashboard.state_bridge import TaskDashboardStateWriter
     from .metrics import collect_optional_metrics
     from .output_names import task_data_file_name
@@ -28,6 +29,8 @@ except ImportError:  # pragma: no cover
     from case_executor import CaseExecutor, CaseJournal, finish_journal
     from run_deadline import parse_deadline
     from tracking_port import TrackingPort
+    from plots import finish_plot, plot_figure
+    from reporting import sweep_markdown
     from dashboard.state_bridge import TaskDashboardStateWriter
     from metrics import collect_optional_metrics
     from output_names import task_data_file_name
@@ -126,7 +129,9 @@ def _write_summary_plot(path: Path, rows: list[dict[str, Any]]) -> None:
     if not rows:
         return
 
-    fig, axes = plt.subplots(2, 1, figsize=(8.5, 6.0), sharex=False)
+    secondary = any(row.get("s12_worst_db") is not None for row in rows)
+    fig = plot_figure((8.5, 6.0 if secondary else 4.5), path)
+    axes = fig.subplots(2 if secondary else 1, 1, squeeze=False)[:, 0]
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         grouped.setdefault(str(row["variable"]), []).append(row)
@@ -146,14 +151,13 @@ def _write_summary_plot(path: Path, rows: list[dict[str, Any]]) -> None:
     axes[0].set_ylabel("Worst S11 (dB)")
     axes[0].grid(True, alpha=0.3)
     axes[0].legend(loc="best", frameon=False)
-    axes[1].set_xlabel("Sweep value")
-    axes[1].set_ylabel("Worst S12 (dB)")
-    axes[1].grid(True, alpha=0.3)
-    if axes[1].lines:
+    axes[-1].set_xlabel("Sweep value")
+    if secondary:
+        axes[1].set_ylabel("Worst S12 (dB)")
+        axes[1].grid(True, alpha=0.25)
         axes[1].legend(loc="best", frameon=False)
     fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
+    finish_plot(fig, path, tight=False)
 
 
 def run_hfss_sweep(config: dict[str, Any], adapter) -> dict[str, Any]:
@@ -264,6 +268,11 @@ def run_hfss_sweep(config: dict[str, Any], adapter) -> dict[str, Any]:
                         "point_index": point_index, "point_count": len(values)},
                 before_solve=lambda: tracking.apply(case["params"]), restore_geometry=tracking.restore)
             if outcome.status != "completed":
+                if dashboard_writer is not None:
+                    try:
+                        dashboard_writer.record_failure(sim_id=next_sim_id)
+                    except Exception as exc:
+                        print(f"Dashboard failure update failed: {exc}")
                 failed_points.append({"sim_id": next_sim_id, "variable": name, "value": value,
                                       "failure_reason": outcome.failure_reason})
                 print(
@@ -338,7 +347,7 @@ def run_hfss_sweep(config: dict[str, Any], adapter) -> dict[str, Any]:
                     print(f"Dashboard snapshot update failed: {exc}")
                     dashboard_writer = None
             print(
-                f"[progress] task=sweep phase=done sim_id={completed_points} total={total_points} "
+                f"[progress] task=sweep phase=done sim_id={next_sim_id} total={total_points} "
                 f"variable={name} point_index={point_index} point_count={len(values)} value={float(value):.6f}",
                 flush=True,
             )
@@ -382,6 +391,9 @@ def run_hfss_sweep(config: dict[str, Any], adapter) -> dict[str, Any]:
         summary_payload = _build_sweep_summary(summary_rows, [str(item["name"]) for item in variables])
         summary_json_path.write_text(json.dumps(summary_payload, indent=2, ensure_ascii=False), encoding="utf-8")
         _write_summary_plot(plot_path, summary_rows)
+        report_path = task_output_dir / "sweep_report.md"
+        with report_path.open("x", encoding="utf-8") as report:
+            report.write(sweep_markdown(config, raw_rows, task_output_dir, total_points, failed_points, stop_reason))
         if dashboard_writer is not None:
             try:
                 status = "Stopped" if stop_reason else ("Failed" if failed_points else "Completed")
@@ -396,6 +408,7 @@ def run_hfss_sweep(config: dict[str, Any], adapter) -> dict[str, Any]:
             "raw_path": str(raw_path),
             "summary_path": str(summary_path),
             "summary_json_path": str(summary_json_path),
+            "report_path": str(report_path),
             "plot_path": str(plot_path),
             "variables": [str(item["name"]) for item in variables],
             "total_points": total_points,

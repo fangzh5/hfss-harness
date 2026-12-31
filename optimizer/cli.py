@@ -15,25 +15,15 @@ from pathlib import Path
 from urllib.parse import quote
 
 try:
-    from .config_io import load_config
-    from .path_utils import (
-        resolve_config_path,
-        resolve_run_stamp,
-        resolve_task_name,
-        resolve_task_output_dir,
-    )
+    from .config_io import load_config, reserve_run
+    from .path_utils import resolve_config_path
     from . import task_runner
-    from .task_config import normalize_task_type
+    from .task_config import normalize_task_type, validate_task_config
 except ImportError:  # pragma: no cover
-    from config_io import load_config
-    from path_utils import (
-        resolve_config_path,
-        resolve_run_stamp,
-        resolve_task_name,
-        resolve_task_output_dir,
-    )
+    from config_io import load_config, reserve_run
+    from path_utils import resolve_config_path
     import task_runner
-    from task_config import normalize_task_type
+    from task_config import normalize_task_type, validate_task_config
 
 
 def _resolve_launch_bool(cli_value, launch_config: dict, key: str, default: bool) -> bool:
@@ -118,8 +108,14 @@ def _start_dashboard_server(
         print(f"Dashboard server not started: missing {dashboard_script}")
         return None, None
 
+    try:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", port))
+    except OSError as exc:
+        print(f"Dashboard server not started: port {port} is unavailable ({exc})")
+        return None, None
     dashboard_log = log_dir / f"dashboard_{stamp}.log"
-    log_fp = dashboard_log.open("w", encoding="utf-8")
+    log_fp = dashboard_log.open("x", encoding="utf-8")
     cmd = [
         sys.executable,
         "-u",
@@ -150,7 +146,6 @@ def _start_dashboard_server(
         print(f"Dashboard server exited immediately; see {dashboard_log}")
         return None, None
 
-    print(f"Dashboard: http://127.0.0.1:{port}/?task_dir={quote(task_output_dir.as_posix(), safe='')}")
     print(f"Dashboard log: {dashboard_log}")
     return proc, log_fp
 
@@ -233,7 +228,7 @@ def _maybe_reexec_algorithm_into_project_venv(config: dict, repo_root: Path, arg
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Launch optimizer with centralized run logs.")
-    parser.add_argument("config", nargs="?", default="configs/template.json", help="Path to the optimizer config.")
+    parser.add_argument("config", help="Path to an optimizer task config.")
     parser.add_argument("--log-dir", default=None, help="Override the log directory root.")
     parser.add_argument(
         "--dashboard",
@@ -273,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         help="Enable live console progress and dashboard startup.",
     )
-    parser.add_argument("--dashboard-port", type=int, default=8765, help="Dashboard server port.")
+    parser.add_argument("--dashboard-port", type=int, help="Override the configured dashboard port.")
     args = parser.parse_args(argv)
 
     script_dir = Path(__file__).resolve().parent
@@ -281,11 +276,14 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(argv or sys.argv[1:])
     config_path = resolve_config_path(args.config, script_dir)
     config = load_config(config_path, script_dir)
+    validate_task_config(config)
+    # A venv relaunch changes cwd. Keep the already-resolved file identity.
+    if args.config in argv:
+        argv[argv.index(args.config)] = str(config_path)
     reexec_exit = _maybe_reexec_algorithm_into_project_venv(config, repo_root, argv)
     if reexec_exit is not None:
         return int(reexec_exit)
     launch_config = config.get("launch", {})
-    task_type = normalize_task_type(config)
     dashboard_enabled = _resolve_launch_bool(args.dashboard, launch_config, "dashboard", True)
     dashboard_browser_enabled = _resolve_launch_bool(
         args.dashboard_browser,
@@ -294,10 +292,13 @@ def main(argv: list[str] | None = None) -> int:
         True,
     )
     silent_enabled = _resolve_launch_bool(args.silent, launch_config, "silent", False)
-    dashboard_port = int(launch_config.get("dashboard_port", args.dashboard_port))
-    task_name = resolve_task_name(config, config_path)
-    stamp = resolve_run_stamp(config.get("optimization", {}).get("run_stamp"))
-    task_output_dir = resolve_task_output_dir(config, script_dir, stamp, task_name=task_name)
+    dashboard_port = args.dashboard_port
+    if dashboard_port is None:
+        dashboard_port = int(launch_config.get("dashboard_port", 8765))
+    if not 1 <= dashboard_port <= 65535:
+        parser.error("dashboard port must be in 1..65535")
+    paths = reserve_run(config, config_path=config_path)
+    task_name, stamp, task_output_dir = paths.task, paths.stamp, paths.output
     if args.log_dir:
         log_root = Path(args.log_dir)
         if not log_root.is_absolute():
@@ -305,14 +306,14 @@ def main(argv: list[str] | None = None) -> int:
         log_dir = log_root / task_name / stamp
     else:
         log_dir = task_output_dir / "logs"
-    task_output_dir.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=log_dir.resolve() == task_output_dir)
 
     out_log = log_dir / f"{task_name}_{stamp}.out.log"
     err_log = log_dir / f"{task_name}_{stamp}.err.log"
 
     dashboard_proc = None
     dashboard_log_fp = None
+    dashboard_ready = False
     dashboard_task_dir = quote(task_output_dir.as_posix(), safe="")
     dashboard_url = f"http://127.0.0.1:{dashboard_port}/?task_dir={dashboard_task_dir}"
     if dashboard_enabled and not silent_enabled:
@@ -324,21 +325,22 @@ def main(argv: list[str] | None = None) -> int:
             dashboard_port,
             hide_console=True,
         )
-        if dashboard_proc is not None and dashboard_browser_enabled:
-            if _wait_for_port("127.0.0.1", dashboard_port, timeout=10.0):
+        if dashboard_proc is not None:
+            dashboard_ready = _wait_for_port("127.0.0.1", dashboard_port, timeout=10.0)
+            if not dashboard_ready:
+                print(f"Dashboard server not ready on port {dashboard_port}")
+            elif dashboard_browser_enabled:
                 try:
                     webbrowser.open_new_tab(dashboard_url)
                     print(f"Opened dashboard browser: {dashboard_url}")
                 except Exception as exc:
                     print(f"Failed to open dashboard browser: {exc}")
-            else:
-                print(f"Dashboard browser not opened: server not ready at {dashboard_url}")
 
     print("=" * 58, flush=True)
     print(f"[task={task_name} | config={config_path.name} | stamp={stamp}]", flush=True)
     print(f"Log dir: {log_dir}", flush=True)
     print(f"Task output dir: {task_output_dir}", flush=True)
-    if dashboard_enabled:
+    if dashboard_ready:
         print(f"Dashboard URL: {dashboard_url}", flush=True)
     print(f"OUT: {out_log}", flush=True)
     print(f"ERR: {err_log}", flush=True)
@@ -346,15 +348,11 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 58, flush=True)
 
     try:
-        with out_log.open("w", encoding="utf-8") as out_fp, err_log.open("w", encoding="utf-8") as err_fp:
+        with out_log.open("x", encoding="utf-8") as out_fp, err_log.open("x", encoding="utf-8") as err_fp:
             tee_out = _TeeWriter(sys.stdout, out_fp)
             tee_err = _TeeWriter(sys.stderr, err_fp)
             with contextlib.redirect_stdout(tee_out), contextlib.redirect_stderr(tee_err):
-                return task_runner.run_task(
-                    str(config_path),
-                    run_stamp=stamp,
-                    task_output_dir=str(task_output_dir),
-                )
+                return task_runner.run_task(config, _reserved=paths)
     finally:
         if dashboard_proc is not None:
             try:

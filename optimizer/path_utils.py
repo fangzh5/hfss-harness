@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -18,74 +19,57 @@ def repo_root(script_dir: Path | None = None) -> Path:
     return script_dir.parent
 
 
+def _installed_package(script_dir: Path) -> bool:
+    """Wheel data lives under optimizer/_resources, outside the user's workspace."""
+    return (script_dir / "_resources").is_dir() or script_dir.parent.name in {"site-packages", "dist-packages"}
+
+
+def _workspace_root(script_dir: Path) -> Path:
+    return Path.cwd() if _installed_package(script_dir) else repo_root(script_dir)
+
+
 def resolve_config_path(raw_path: str, script_dir: Path | None = None) -> Path:
-    """Resolve config paths from the repo root or the legacy optimizer/configs folder."""
+    """Require the requested path, allowing only unambiguous filename shortcuts."""
     script_dir = script_dir or Path(__file__).resolve().parent
-    repo = repo_root(script_dir)
     path = Path(raw_path)
+    if path.is_dir():
+        raise IsADirectoryError(f"Configuration must be a file: {path.resolve()}")
+    # Preserve an explicit './' prefix, which pathlib alone would discard.
+    if path.is_absolute() or os.path.dirname(raw_path):
+        if path.is_file():
+            return path.resolve()
+        if path.parts[:2] == ("optimizer", "configs") and len(path.parts) > 2 and ".." not in path.parts:
+            migrated = Path.cwd() / Path(*path.parts[1:])
+            if migrated.is_file():
+                warnings.warn(f"Legacy config path {path} moved to {migrated}", FutureWarning, stacklevel=2)
+                return migrated.resolve()
+        raise FileNotFoundError(f"Configuration not found: {path.resolve()}")
 
-    candidates: list[Path] = []
-    if path.is_absolute():
-        candidates.append(path)
-    else:
-        candidates.extend(
-            [
-                path,
-                (Path.cwd() / path),
-                (script_dir / path),
-                (repo / path),
-            ]
-        )
-
-        if path.parts[:2] == ("optimizer", "configs") and len(path.parts) > 2:
-            candidates.append(repo / "configs" / Path(*path.parts[2:]))
-        elif path.parts and path.parts[0] == "configs" and len(path.parts) > 1:
-            candidates.append(repo / "configs" / Path(*path.parts[1:]))
-
-        candidates.extend(
-            [
-                repo / "configs" / path.name,
-                script_dir / "configs" / path.name,
-                script_dir / path.name,
-            ]
-        )
-
-    seen: set[str] = set()
-    for candidate in candidates:
-        try:
-            resolved = candidate.resolve()
-        except Exception:
-            resolved = candidate
-        key = str(resolved)
-        if key in seen:
-            continue
-        seen.add(key)
-        if resolved.exists():
-            return resolved
-
-    if candidates:
-        try:
-            return candidates[-1].resolve()
-        except Exception:
-            return candidates[-1]
-
-    return path
+    roots = [Path.cwd(), Path.cwd() / "configs"]
+    if not _installed_package(script_dir):
+        repo = repo_root(script_dir)
+        roots.extend([repo, repo / "configs", script_dir, script_dir / "configs"])
+    matches = {candidate.resolve() for root in roots if (candidate := root / path).is_file()}
+    if not matches:
+        raise FileNotFoundError(f"Configuration not found: {path}")
+    if len(matches) > 1:
+        choices = ", ".join(str(match) for match in sorted(matches))
+        raise ValueError(f"Ambiguous configuration {path}; specify the exact path: {choices}")
+    return matches.pop()
 
 
 def resolve_original_project_dir(config: dict, script_dir: Path | None = None) -> Path:
     script_dir = script_dir or Path(__file__).resolve().parent
-    repo = repo_root(script_dir)
     hfss_config = config.get("simulator", {}).get("hfss", {})
-    project_path = Path(hfss_config.get("project_path", ""))
+    if not hfss_config.get("project_path"):
+        return _workspace_root(script_dir)
+    project_path = Path(hfss_config["project_path"])
 
     if project_path.is_absolute():
         return project_path.parent.resolve()
 
-    candidate = (script_dir / project_path).resolve()
-    if candidate.exists():
-        return candidate.parent
-
-    return candidate.parent
+    base = Path.cwd() if _installed_package(script_dir) else script_dir
+    return (base / project_path).resolve().parent
 
 
 def resolve_run_stamp(raw_stamp: str | None = None) -> str:
@@ -160,8 +144,6 @@ def resolve_task_name(config: dict, config_path: str | Path | None = None) -> st
 
 def _resolve_root(config: dict, script_dir: Path | None, key_path: tuple[str, ...], default_name: str) -> Path:
     script_dir = script_dir or Path(__file__).resolve().parent
-    repo = repo_root(script_dir)
-    original_project_dir = resolve_original_project_dir(config, script_dir)
 
     cursor = config
     for key in key_path:
@@ -175,9 +157,9 @@ def _resolve_root(config: dict, script_dir: Path | None, key_path: tuple[str, ..
         path = Path(configured)
         if path.is_absolute():
             return path.resolve()
-        return (original_project_dir / path).resolve()
+        return (resolve_original_project_dir(config, script_dir) / path).resolve()
 
-    return (repo / default_name).resolve()
+    return (_workspace_root(script_dir) / default_name).resolve()
 
 
 def resolve_runs_root(config: dict, script_dir: Path | None = None) -> Path:

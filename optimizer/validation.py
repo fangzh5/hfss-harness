@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 try:
@@ -22,8 +21,10 @@ try:
         task_results_file_name,
     )
     from .path_utils import resolve_run_stamp, resolve_task_output_dir
+    from .plots import finish_plot, plot_figure
+    from .reporting import validation_markdown
     from .result_records import build_simulation_record
-    from .task_config import validate_task_config
+    from .task_config import resolve_evaluation_mode, validate_task_config, validation_parameters
     from .case_executor import CaseExecutor, CaseJournal, finish_journal
     from .run_deadline import parse_deadline
 except ImportError:  # pragma: no cover
@@ -37,8 +38,10 @@ except ImportError:  # pragma: no cover
         task_results_file_name,
     )
     from path_utils import resolve_run_stamp, resolve_task_output_dir
+    from plots import finish_plot, plot_figure
+    from reporting import validation_markdown
     from result_records import build_simulation_record
-    from task_config import validate_task_config
+    from task_config import resolve_evaluation_mode, validate_task_config, validation_parameters
     from case_executor import CaseExecutor, CaseJournal, finish_journal
     from run_deadline import parse_deadline
 
@@ -116,17 +119,6 @@ def _case_name(case: dict[str, Any], index: int) -> str:
     return f"case_{index:03d}"
 
 
-def _case_params(case: dict[str, Any]) -> dict[str, Any]:
-    params = case.get("params")
-    if isinstance(params, dict) and params:
-        return dict(params)
-    return {
-        str(key): value
-        for key, value in case.items()
-        if key not in {"name", "params"}
-    }
-
-
 def _summarize_far_field(extra_metrics: dict[str, Any]) -> dict[str, Any]:
     far_field = extra_metrics.get("far_field") if isinstance(extra_metrics, dict) else None
     if not isinstance(far_field, dict):
@@ -135,55 +127,16 @@ def _summarize_far_field(extra_metrics: dict[str, Any]) -> dict[str, Any]:
     return summary if isinstance(summary, dict) else {}
 
 
-def _build_report_md(config: dict[str, Any], summary_rows: list[dict[str, Any]], report_path: Path) -> str:
-    lines = [
-        "# Validation Report",
-        "",
-        f"- `task_type`: `{config.get('task_type', 'val')}`",
-        f"- `task_output_dir`: `{report_path.parent}`",
-        f"- `case_count`: `{len(summary_rows)}`",
-        "",
-    ]
-
-    if not summary_rows:
-        lines.append("No validation cases were evaluated.")
-        return "\n".join(lines) + "\n"
-
-    ranked = sorted(summary_rows, key=lambda row: (row.get("cost") is None, row.get("cost", float("inf"))))
-    lines.extend(
-        [
-            "## Case Summary",
-            "",
-            "| Case | Cost | S11 max (dB) | S12 max (dB) | Pointing error (deg) | Target met |",
-            "| --- | ---: | ---: | ---: | ---: | --- |",
-        ]
-    )
-    for row in ranked:
-        lines.append(
-            "| {case} | {cost} | {s11} | {s12} | {pe} | {met} |".format(
-                case=row.get("case_name", ""),
-                cost=f"{float(row['cost']):.4f}" if row.get("cost") is not None else "N/A",
-                s11=f"{float(row['s11_max']):.2f}" if row.get("s11_max") is not None else "N/A",
-                s12=f"{float(row['s12_max']):.2f}" if row.get("s12_max") is not None else "N/A",
-                pe=(
-                    f"{float(row['pointing_error_worst_deg']):.3f}"
-                    if row.get("pointing_error_worst_deg") is not None
-                    else "N/A"
-                ),
-                met=str(bool(row.get("target_met", False))),
-            )
-        )
-
-    return "\n".join(lines) + "\n"
-
-
 def _plot_overview(output_path: Path, summary_rows: list[dict[str, Any]]) -> None:
     if not summary_rows:
         return
 
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    from matplotlib import colormaps
+
+    fig = plot_figure((13, 5), output_path)
+    axes = fig.subplots(1, 2)
     ax_s11, ax_metric = axes
-    colors = plt.cm.tab20(np.linspace(0, 1, max(len(summary_rows), 1)))
+    colors = colormaps["tab20"](np.linspace(0, 1, max(len(summary_rows), 1)))
 
     for idx, row in enumerate(summary_rows):
         freqs = row.get("freqs", [])
@@ -202,13 +155,15 @@ def _plot_overview(output_path: Path, summary_rows: list[dict[str, Any]]) -> Non
     case_names = [row.get("case_name", f"case_{idx+1}") for idx, row in enumerate(summary_rows)]
     costs = [float(row.get("cost", 0.0)) if row.get("cost") is not None else 0.0 for row in summary_rows]
     pe_values = [
-        float(row.get("pointing_error_worst_deg", 0.0)) if row.get("pointing_error_worst_deg") is not None else 0.0
+        float(row["pointing_error_worst_deg"]) if row.get("pointing_error_worst_deg") is not None else np.nan
         for row in summary_rows
     ]
     x = np.arange(len(case_names))
-    width = 0.38
-    ax_metric.bar(x - width / 2, costs, width, label="Cost", color="#3b82f6")
-    ax_metric.bar(x + width / 2, pe_values, width, label="Pointing error", color="#f97316")
+    if np.any(np.isfinite(pe_values)):
+        ax_metric.bar(x - 0.19, costs, 0.38, label="Cost", color="#3b82f6")
+        ax_metric.bar(x + 0.19, pe_values, 0.38, label="Pointing error (deg)", color="#f97316")
+    else:
+        ax_metric.bar(x, costs, 0.55, label="Cost", color="#3b82f6")
     ax_metric.set_title("Case Ranking")
     ax_metric.set_xticks(x)
     ax_metric.set_xticklabels(case_names, rotation=30, ha="right")
@@ -216,8 +171,7 @@ def _plot_overview(output_path: Path, summary_rows: list[dict[str, Any]]) -> Non
     ax_metric.legend()
 
     fig.tight_layout()
-    fig.savefig(output_path, dpi=160, bbox_inches="tight")
-    plt.close(fig)
+    finish_plot(fig, output_path)
 
 
 def run_val_cases(config: dict[str, Any], adapter) -> dict[str, Any]:
@@ -280,7 +234,7 @@ def run_val_cases(config: dict[str, Any], adapter) -> dict[str, Any]:
                 stop_reason = "user_stop"
                 break
             case_name = _case_name(case, index)
-            params = _case_params(case)
+            params = validation_parameters(case)
             attempted_cases += 1
             next_sim_id = index
             if dashboard_writer is not None:
@@ -305,6 +259,11 @@ def run_val_cases(config: dict[str, Any], adapter) -> dict[str, Any]:
             outcome = executor.execute(index, params, fields={"task_type": "val", "case_name": case_name,
                                        "case_index": index, "case_count": case_count})
             if outcome.status != "completed":
+                if dashboard_writer is not None:
+                    try:
+                        dashboard_writer.record_failure(sim_id=next_sim_id)
+                    except Exception as exc:
+                        print(f"Dashboard failure update failed: {exc}")
                 failed_cases.append({"case_name": case_name, "case_index": index,
                                      "failure_reason": outcome.failure_reason})
                 print(
@@ -408,7 +367,9 @@ def run_val_cases(config: dict[str, Any], adapter) -> dict[str, Any]:
         else:
             _write_jsonl(raw_path, raw_rows)
         _write_csv(summary_path, summary_rows)
-        report_md = _build_report_md(config, summary_rows, report_path)
+        report_config = {**config, "target": fitness_calc.evaluation_target(),
+                         "evaluation_mode": resolve_evaluation_mode(config)}
+        report_md = validation_markdown(report_config, summary_rows, report_path.parent, failed_cases, stop_reason)
         report_path.write_text(report_md, encoding="utf-8")
         _plot_overview(overview_path, summary_rows)
         if dashboard_writer is not None:

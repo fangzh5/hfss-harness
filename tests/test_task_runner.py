@@ -116,7 +116,7 @@ def test_run_task_dispatches_sweep(monkeypatch, tmp_path):
     monkeypatch.setattr(task_runner, "run_hfss_sweep", lambda config, adapter: seen.setdefault("branch", "sweep"))
     monkeypatch.setattr(task_runner, "save_config_snapshot", lambda output_dir, config: seen.setdefault("saved", str(output_dir)))
 
-    exit_code = task_runner.run_task(str(config_path))
+    exit_code = task_runner.run_task(str(config_path), task_output_dir=tmp_path / "out")
 
     assert exit_code == 0
     assert seen["branch"] == "sweep"

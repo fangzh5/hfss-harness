@@ -7,9 +7,7 @@ import json
 import os
 import sys
 import time
-import tempfile
 from pathlib import Path
-import matplotlib.pyplot as plt
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,14 +17,16 @@ try:
     from .metrics import collect_optional_metrics as _shared_collect_optional_metrics
     from .case_executor import CaseExecutor, CaseJournal, finish_journal
     from .provenance import build_execution_manifest, valid_manifest
+    from .plots import finish_plot, plot_figure
+    from .reporting import optimization_markdown
     from .results import TraceData, ResultBundle
     from .stage_transition import restart_stage
-    from .result_records import pareto_front_for_json
+    from .result_records import ADAPTIVE_COLUMNS, COST_COLUMNS, RAW_METRIC_COLUMNS, pareto_front_for_json
     from .adapters import CSVAdapter, HFSSAdapter
     from .adapters.base import SimulatorAdapter
     from .algorithms import BOOptimizer, CMAESOptimizer, DEOptimizer, NSGA2Optimizer, PSOOptimizer
     from .algorithms.bo import DuplicateCandidateExhausted
-    from .config_io import load_config, save_config_snapshot
+    from .config_io import RunPaths, load_config, reserve_run, save_config_snapshot
     from .core import FitnessCalculator, FitnessResult, ParameterManager
     from .output_names import (
         task_data_file_name,
@@ -35,28 +35,26 @@ try:
         task_history_file_name,
         task_pareto_front_file_name,
     )
-    from .path_utils import (
-        resolve_task_name,
-        resolve_task_output_dir,
-        resolve_task_work_dir,
-        resolve_run_stamp,
-    )
+    from .path_utils import resolve_task_output_dir
     from .sweep import run_hfss_sweep
     from .validation import run_val_cases
-    from .task_config import normalize_task_type, validate_task_config, resolve_evaluation_mode, resolve_algorithm_method
+    from .task_config import (normalize_task_type, validate_task_config, resolve_evaluation_mode,
+                              resolve_algorithm_method, resolve_initial_point)
 except ImportError:  # pragma: no cover
     from run_deadline import parse_deadline, budget_exhausted
     from metrics import collect_optional_metrics as _shared_collect_optional_metrics
     from case_executor import CaseExecutor, CaseJournal, finish_journal
     from provenance import build_execution_manifest, valid_manifest
+    from plots import finish_plot, plot_figure
+    from reporting import optimization_markdown
     from results import TraceData, ResultBundle
     from stage_transition import restart_stage
-    from result_records import pareto_front_for_json
+    from result_records import ADAPTIVE_COLUMNS, COST_COLUMNS, RAW_METRIC_COLUMNS, pareto_front_for_json
     from adapters import CSVAdapter, HFSSAdapter
     from adapters.base import SimulatorAdapter
     from algorithms import BOOptimizer, CMAESOptimizer, DEOptimizer, NSGA2Optimizer, PSOOptimizer
     from algorithms.bo import DuplicateCandidateExhausted
-    from config_io import load_config, save_config_snapshot
+    from config_io import RunPaths, load_config, reserve_run, save_config_snapshot
     from core import FitnessCalculator, FitnessResult, ParameterManager
     from output_names import (
         task_data_file_name,
@@ -65,15 +63,11 @@ except ImportError:  # pragma: no cover
         task_history_file_name,
         task_pareto_front_file_name,
     )
-    from path_utils import (
-        resolve_task_name,
-        resolve_task_output_dir,
-        resolve_task_work_dir,
-        resolve_run_stamp,
-    )
+    from path_utils import resolve_task_output_dir
     from sweep import run_hfss_sweep
     from validation import run_val_cases
-    from task_config import normalize_task_type, validate_task_config, resolve_evaluation_mode, resolve_algorithm_method
+    from task_config import (normalize_task_type, validate_task_config, resolve_evaluation_mode,
+                            resolve_algorithm_method, resolve_initial_point)
 
 try:
     from dashboard.state_bridge import DashboardStateWriter
@@ -145,17 +139,21 @@ def create_algorithm(config: dict, param_mgr: ParameterManager):
     """Create the optimization algorithm."""
     algo_config = config.get("algorithm", {})
     method = resolve_algorithm_method(algo_config)
+    advanced = algo_config.get("advanced", {})
+    seed = advanced.get("seed")
+    rng = np.random.RandomState(seed) if seed is not None else np.random
     opt_config = config.get("optimization", {})
     seed_initial_point = _should_seed_initial_point(opt_config)
     continuous_search = _use_continuous_search(method, opt_config)
 
     bounds = param_mgr.get_bounds()
     step_size = param_mgr.get_step_size()
-    initial_point = _resolve_initial_point(opt_config, param_mgr)
+    initial_point = resolve_initial_point(opt_config, param_mgr)
 
     if method == "pso":
         algorithm = PSOOptimizer(
             bounds=bounds,
+            rng=rng,
             n_particles=algo_config.get("population_size", 30),
             step_size=step_size,
         )
@@ -175,12 +173,14 @@ def create_algorithm(config: dict, param_mgr: ParameterManager):
             initial_population = _build_seeded_de_population(
                 param_mgr=param_mgr,
                 pop_size=pop_size,
+                rng=rng,
                 initial_point=initial_point,
                 continuous_search=continuous_search,
             )
 
         algorithm = DEOptimizer(
             bounds=bounds,
+            rng=rng,
             pop_size=pop_size,
             strategy=algo_config.get("strategy", "jade"),
             F=algo_config.get("mutation", 0.55),
@@ -208,12 +208,14 @@ def create_algorithm(config: dict, param_mgr: ParameterManager):
             initial_population = _build_seeded_de_population(
                 param_mgr=param_mgr,
                 pop_size=pop_size,
+                rng=rng,
                 initial_point=initial_point,
                 continuous_search=continuous_search,
             )
 
         algorithm = NSGA2Optimizer(
             bounds=bounds,
+            rng=rng,
             pop_size=pop_size,
             crossover_prob=algo_config.get("crossover_prob", 0.9),
             mutation_prob=algo_config.get("mutation_prob"),
@@ -229,6 +231,7 @@ def create_algorithm(config: dict, param_mgr: ParameterManager):
     if method == "bo":
         algorithm = BOOptimizer(
             bounds=bounds,
+            seed=seed,
             n_initial=algo_config.get("n_initial", max(2 * param_mgr.n_params, 4)),
             strategy=algo_config.get("strategy", "tr"),
             acquisition=algo_config.get("acquisition", "log_ei"),
@@ -242,49 +245,16 @@ def create_algorithm(config: dict, param_mgr: ParameterManager):
         return algorithm
 
     if method == "cmaes":
-        advanced = algo_config.get("advanced") or {}
         return CMAESOptimizer(
             bounds=bounds,
             initial_point=initial_point,
             mode=algo_config.get("mode", "local"),
             seed_initial_point=seed_initial_point,
             sigma0=advanced.get("sigma0"),
-            seed=advanced.get("seed"),
+            seed=seed,
         )
 
     raise ValueError(f"Unsupported algorithm: {method}")
-
-
-def _resolve_initial_point(opt_config: dict, param_mgr: ParameterManager):
-    """Resolve an optional seed point from config."""
-    raw_point = opt_config.get("initial_point")
-    if raw_point is None:
-        raw_point = opt_config.get("seed_point")
-
-    if raw_point is None:
-        return None
-
-    if isinstance(raw_point, dict):
-        names = param_mgr.get_param_names()
-        try:
-            return np.array([float(raw_point[name]) for name in names], dtype=float)
-        except Exception as error:
-            print(f"Invalid initial_point mapping; ignored: {error}")
-            return None
-
-    try:
-        values = np.array(raw_point, dtype=float)
-    except Exception as error:
-        print(f"Invalid initial_point value; ignored: {error}")
-        return None
-
-    if len(values) != param_mgr.n_params:
-        print(
-            f"Invalid initial_point length {len(values)}; expected {param_mgr.n_params}. Ignored."
-        )
-        return None
-
-    return values
 
 
 def _should_seed_initial_point(opt_config: dict) -> bool:
@@ -623,6 +593,7 @@ def _build_seeded_de_population(
     initial_point,
     *,
     continuous_search: bool = False,
+    rng=None,
 ) -> np.ndarray:
     """Build a DE initial population with one seed and global coverage.
 
@@ -644,12 +615,13 @@ def _build_seeded_de_population(
     if pop_size <= 1:
         return population
 
+    rng = np.random if rng is None else rng
     remaining = pop_size - 1
     lhs = np.zeros((remaining, param_mgr.n_params), dtype=float)
     for dim, (low, high) in enumerate(bounds):
         cut_points = np.linspace(0.0, 1.0, remaining + 1)
-        samples = cut_points[:-1] + np.random.uniform(0.0, 1.0 / remaining, remaining)
-        np.random.shuffle(samples)
+        samples = cut_points[:-1] + rng.uniform(0.0, 1.0 / remaining, remaining)
+        rng.shuffle(samples)
         lhs[:, dim] = low + samples * (high - low)
 
     for i in range(remaining):
@@ -670,7 +642,7 @@ def _revalidate_export_candidate(
     fitness_calc: FitnessCalculator,
     best_params: np.ndarray | None,
     *, executor=None, case_id=None, enrich_metrics=None,
-    case_role="export_verification", case_fields=None, before_solve=None,
+    case_role="export_verification", case_fields=None, before_solve=None, verified_trace=None,
 ):
     """Quantize the best point for manufacturing and re-evaluate it."""
     if best_params is None:
@@ -690,6 +662,9 @@ def _revalidate_export_candidate(
             enrich_metrics=(lambda extra: enrich_metrics(extra, export_params)) if enrich_metrics else None)
         if outcome.status != "completed":
             raise RuntimeError(f"Manufacturable export verification failed: {outcome.failure_reason}")
+        if verified_trace is not None:
+            verified_trace.update(freqs=outcome.freqs, s11=outcome.s11, s12=outcome.s12,
+                                  extra_metrics=outcome.extra_metrics)
         outcome.fitness.params = export_params.copy()
         return export_params, float(outcome.fitness.cost), outcome.fitness
 
@@ -986,20 +961,16 @@ def plot_s11(freqs: np.ndarray, s11: np.ndarray, output_path: str = None, thresh
     """Plot S11 versus frequency."""
     f_ghz = np.asarray(freqs, dtype=float)
 
-    plt.figure(figsize=(10, 6))
-    plt.plot(f_ghz, s11, "b-", linewidth=2)
-    plt.axhline(threshold, color="r", linestyle="--", alpha=0.7, label=f"{threshold:.0f} dB")
-    plt.xlabel("Frequency (GHz)")
-    plt.ylabel("S11 (dB)")
-    plt.title("S11 vs Frequency")
-    plt.grid(True, alpha=0.3)
-    plt.legend()
-
+    fig = plot_figure((10, 6), output_path)
+    ax = fig.subplots()
+    ax.plot(f_ghz, s11, "b-", linewidth=2)
+    ax.axhline(threshold, color="r", linestyle="--", alpha=0.7, label=f"{threshold:.0f} dB")
+    ax.set(xlabel="Frequency (GHz)", ylabel="S11 (dB)", title="S11 vs Frequency")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    finish_plot(fig, output_path, dpi=150)
     if output_path:
-        plt.savefig(output_path, dpi=150, bbox_inches="tight")
         print(f"Saved plot: {output_path}")
-    else:
-        plt.show()
 
 
 def plot_fitness_trend(raw_costs: list[float], output_path: str = None):
@@ -1011,7 +982,8 @@ def plot_fitness_trend(raw_costs: list[float], output_path: str = None):
     sims = np.arange(1, raw.size + 1)
     best = np.minimum.accumulate(raw)
 
-    fig, ax = plt.subplots(figsize=(10.5, 5.8))
+    fig = plot_figure((10.5, 5.8), output_path)
+    ax = fig.subplots()
     ax.plot(sims, raw, color="#999999", linewidth=1.0, alpha=0.55, label="raw fitness")
     ax.plot(sims, best, color="#1f77b4", linewidth=2.4, label="best-so-far")
     ax.scatter([sims[0], sims[-1]], [best[0], best[-1]], color=["#2ca02c", "#d62728"], s=28, zorder=3)
@@ -1022,26 +994,7 @@ def plot_fitness_trend(raw_costs: list[float], output_path: str = None):
     ax.legend(frameon=False)
     fig.tight_layout()
 
-    if output_path:
-        output_path = str(output_path)
-        output_dir = os.path.dirname(output_path)
-        if output_dir:
-            os.makedirs(output_dir, exist_ok=True)
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix="fitness_trend_", suffix=".png", dir=output_dir or None)
-        try:
-            os.close(tmp_fd)
-            fig.savefig(tmp_name, dpi=160, bbox_inches="tight")
-            os.replace(tmp_name, output_path)
-        finally:
-            if os.path.exists(tmp_name):
-                try:
-                    os.remove(tmp_name)
-                except OSError:
-                    pass
-    else:
-        plt.show()
-
-    plt.close(fig)
+    finish_plot(fig, output_path)
 
 
 def plot_pareto_front(
@@ -1071,7 +1024,8 @@ def plot_pareto_front(
         x_label = str(objective_defs[0].get("name", objective_defs[0].get("type", x_label)))
         y_label = str(objective_defs[1].get("name", objective_defs[1].get("type", y_label)))
 
-    fig, ax = plt.subplots(figsize=(8.5, 6.2))
+    fig = plot_figure((8.5, 6.2), output_path)
+    ax = fig.subplots()
     ax.scatter(xs, ys, color="#1f77b4", s=42, alpha=0.9)
     ax.set_title("Pareto Front")
     ax.set_xlabel(x_label)
@@ -1079,26 +1033,15 @@ def plot_pareto_front(
     ax.grid(True, alpha=0.25)
     fig.tight_layout()
 
-    if output_path:
-        output_path = str(output_path)
-        output_dir = os.path.dirname(output_path)
-        if output_dir:
-            os.makedirs(output_dir, exist_ok=True)
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix="pareto_front_", suffix=".png", dir=output_dir or None)
-        try:
-            os.close(tmp_fd)
-            fig.savefig(tmp_name, dpi=160, bbox_inches="tight")
-            os.replace(tmp_name, output_path)
-        finally:
-            if os.path.exists(tmp_name):
-                try:
-                    os.remove(tmp_name)
-                except OSError:
-                    pass
-    else:
-        plt.show()
+    finish_plot(fig, output_path)
 
-    plt.close(fig)
+
+def _csv_parameter_values(names, params):
+    if params is None:
+        return [""] * len(names)
+    if len(params) != len(names):
+        raise ValueError("Parameter vector length must match CSV header")
+    return [float(value) for value in params]
 
 
 class OptimizationLogger:
@@ -1108,35 +1051,12 @@ class OptimizationLogger:
         self.log_path = log_path
         self.param_names = param_names
         self.sim_id = 0
-        self.fp = open(log_path, "w", encoding="utf-8")
+        self.fp = open(log_path, "w", encoding="utf-8", newline="")
+        self._writer = csv.writer(self.fp)
 
-        self.component_columns = [
-            "violation_cost",
-            "bandwidth_cost",
-            "coverage_cost",
-            "depth_bonus",
-            "geometry_penalty",
-            "s12_cost",
-            "gain_cost",
-            "constraint_penalty",
-        ]
-        self.raw_metric_columns = [
-            "violation_raw",
-            "bandwidth_gap_raw",
-            "coverage_gap_raw",
-            "depth_raw",
-            "s12_violation_raw",
-            "gain_violation_raw",
-            "geometry_raw",
-            "constraint_raw",
-        ]
-        self.adaptive_columns = [
-            "adaptive_violation",
-            "adaptive_bandwidth",
-            "adaptive_coverage",
-            "adaptive_s12",
-            "adaptive_gain",
-        ]
+        self.component_columns = COST_COLUMNS
+        self.raw_metric_columns = RAW_METRIC_COLUMNS
+        self.adaptive_columns = ADAPTIVE_COLUMNS
         self.objective_columns = [
             "constraint_violation",
             "objective_1",
@@ -1148,17 +1068,14 @@ class OptimizationLogger:
             "bo_pred_mean",
             "bo_pred_std",
             "bo_abs_error",
+            "bo_diagnostics",
         ]
 
-        header = "sim_id,iter,cost,s11_max,bandwidth,s12_max,target_met,checkpoint"
-        header += "," + ",".join(self.component_columns)
-        header += "," + ",".join(self.raw_metric_columns)
-        header += "," + ",".join(self.adaptive_columns)
-        header += "," + ",".join(self.objective_columns)
-        header += "," + ",".join(self.bo_columns)
-        if param_names:
-            header += "," + ",".join(param_names)
-        self.fp.write(header + "\n")
+        self._writer.writerow([
+            "sim_id", "iter", "cost", "s11_max", "bandwidth", "s12_max", "target_met", "checkpoint",
+            *self.component_columns, *self.raw_metric_columns, *self.adaptive_columns,
+            *self.objective_columns, *self.bo_columns, "sim_time", "stage", *(param_names or []),
+        ])
         self.fp.flush()
 
     def log(
@@ -1177,29 +1094,32 @@ class OptimizationLogger:
         objectives: list = None,
         constraint_violation: float = None,
         bo_diagnostics: dict = None,
+        sim_time: float = None,
+        stage: str = "",
+        sim_id: int = None,
     ):
         component_costs = component_costs or {}
         raw_metrics = raw_metrics or {}
         adaptive_scales = adaptive_scales or {}
         objectives = objectives or []
         bo_diagnostics = bo_diagnostics or {}
-        self.sim_id += 1
+        self.sim_id = self.sim_id + 1 if sim_id is None else int(sim_id)
         parts = [
             str(self.sim_id),
             str(iteration),
-            f"{cost:.6f}",
-            f"{s11_max:.2f}" if s11_max is not None else "N/A",
-            f"{bandwidth:.4f}" if bandwidth is not None else "N/A",
-            f"{s12_max:.2f}" if s12_max is not None else "N/A",
+            float(cost),
+            float(s11_max) if s11_max is not None else "N/A",
+            float(bandwidth) if bandwidth is not None else "N/A",
+            float(s12_max) if s12_max is not None else "N/A",
             str(target_met),
             str(is_checkpoint),
         ]
         for key in self.component_columns:
             value = component_costs.get(key)
-            parts.append(f"{float(value):.6f}" if value is not None else "0.000000")
+            parts.append(float(value) if value is not None else "0.000000")
         for key in self.raw_metric_columns:
             value = raw_metrics.get(key)
-            parts.append(f"{float(value):.6f}" if value is not None else "0.000000")
+            parts.append(float(value) if value is not None else "0.000000")
         adaptive_map = {
             "adaptive_violation": adaptive_scales.get("violation"),
             "adaptive_bandwidth": adaptive_scales.get("bandwidth"),
@@ -1209,20 +1129,20 @@ class OptimizationLogger:
         }
         for key in self.adaptive_columns:
             value = adaptive_map.get(key)
-            parts.append(f"{float(value):.6f}" if value is not None else "1.000000")
+            parts.append(float(value) if value is not None else "1.000000")
         objective_values = [constraint_violation] + list(objectives[:3])
         while len(objective_values) < len(self.objective_columns):
             objective_values.append(None)
         for value in objective_values[: len(self.objective_columns)]:
-            parts.append(f"{float(value):.6f}" if value is not None else "N/A")
+            parts.append(float(value) if value is not None else "N/A")
         parts.append(str(bo_diagnostics.get("phase", "") or ""))
         for key in ("pred_mean", "pred_std", "abs_error"):
             value = bo_diagnostics.get(key)
-            parts.append(f"{float(value):.6f}" if value is not None else "N/A")
-        if params is not None:
-            parts.extend([f"{p:.6f}" for p in params])
-
-        self.fp.write(",".join(parts) + "\n")
+            parts.append(float(value) if value is not None else "N/A")
+        parts.append(json.dumps(bo_diagnostics, separators=(",", ":")) if bo_diagnostics else "")
+        parts.extend((float(sim_time) if sim_time is not None else "", stage))
+        parts.extend(_csv_parameter_values(self.param_names or [], params))
+        self._writer.writerow(parts)
         self.fp.flush()
 
     def close(self):
@@ -1263,7 +1183,8 @@ class SimulationDataLogger:
             if param_names:
                 header.extend(param_names)
             header.extend(["s_freqs", "s11", "s12", "g_freqs", "gain"])
-            self.full_fp.write(",".join(header) + "\n")
+            self._writer = csv.writer(self.full_fp)
+            self._writer.writerow(header)
         else:
             self.full_path = os.path.join(output_dir, task_data_file_name(self.task_type, "jsonl"))
             self.full_fp = open(self.full_path, "w", encoding="utf-8")
@@ -1366,16 +1287,16 @@ class SimulationDataLogger:
         g_freqs: np.ndarray = None,
         gain: np.ndarray = None,
         extra_metrics: dict = None,
+        sim_id: int = None,
     ):
         if not self.enabled or not self.full_fp:
             return
 
-        self.sim_id += 1
+        self.sim_id = self.sim_id + 1 if sim_id is None else int(sim_id)
 
         if self.storage_format == "csv":
             parts = [str(self.sim_id), str(iter_num)]
-            if params is not None:
-                parts.extend([f"{p:.6f}" for p in params])
+            parts.extend(_csv_parameter_values(self.param_names or [], params))
 
             s_freqs_json = json.dumps(freqs.tolist()) if freqs is not None else "[]"
             s11_json = json.dumps(s11.tolist()) if s11 is not None else "[]"
@@ -1384,7 +1305,7 @@ class SimulationDataLogger:
             gain_json = json.dumps(gain.tolist()) if gain is not None else ""
 
             parts.extend([s_freqs_json, s11_json, s12_json, g_freqs_json, gain_json])
-            self.full_fp.write(",".join(parts) + "\n")
+            self._writer.writerow(parts)
         else:
             far_field = extra_metrics.get("far_field") if isinstance(extra_metrics, dict) else None
             if not self._far_field_meta_written and isinstance(far_field, dict):
@@ -1439,6 +1360,8 @@ def run_optimization(config: dict, adapter: HFSSAdapter, param_mgr: ParameterMan
         # retains its verified point; nothing should mutate the work model now.
         (output_dir / "optimization_summary.json").write_text(
             json.dumps(adapter.last_task_outcome, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        with (output_dir / "opt_report.md").open("x", encoding="utf-8") as report:
+            report.write(optimization_markdown(config, adapter.last_task_outcome, output_dir))
         finish_journal(journal, status=adapter.last_task_outcome["status"],
                        reason=adapter._task_completion_message or adapter.last_task_outcome.get("termination_reason"),
                        writer=adapter._task_dashboard_writer)
@@ -1509,7 +1432,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
     if cleanup_every <= 0:
         cleanup_every = DEFAULT_CACHE_CLEANUP_EVERY
     run_stamp = opt_config.get("run_stamp")
-    initial_point = _resolve_initial_point(opt_config, param_mgr)
+    initial_point = resolve_initial_point(opt_config, param_mgr)
     seed_initial_point = _should_seed_initial_point(opt_config)
     seed_point = None
     if seed_initial_point and initial_point is not None:
@@ -1562,6 +1485,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
         nonlocal export_solve_attempts
         export_solve_attempts += 1
         adapter.last_task_outcome["export_verification_solve_attempts"] = export_solve_attempts
+        adapter.last_task_outcome["total_solve_attempts"] = solve_attempts + export_solve_attempts
 
     def export_periodic_best():
         nonlocal last_periodic_export_sim
@@ -1649,7 +1573,20 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
     iteration = 0
     patience_counter = 0
     sim_count = 0
+    valid_simulations = 0
     solve_attempts = 0
+    progress = adapter.last_task_outcome
+    progress.update(solve_attempts=0, valid_simulations=0, history_loaded=history_load_summary["loaded"],
+                    cache_reused=0, cache_rejected=0, export_verification_solve_attempts=0,
+                    total_solve_attempts=0)
+
+    def record_evaluation_target():
+        if callable(getattr(fitness_calc, "evaluation_target", None)):
+            progress["evaluation_target"] = fitness_calc.evaluation_target()
+
+    record_evaluation_target()
+    if dashboard_writer is not None:
+        dashboard_writer.solve_progress = progress
     simulation_cache: dict[tuple[str, ...], dict] = {}
     for data in history_load_summary.get("raw_history", []):
         simulation_cache[_simulation_cache_key(data["params"], param_mgr, adapter)] = data
@@ -1709,7 +1646,9 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
             print(f"\n{exc}")
             termination_reason = "duplicate_retries"
             break
-        if seed_point is not None and effective_iteration == 1 and algo_method != "cmaes":
+        # BO owns its seed, including whether history already contains it. Replacing
+        # suggest() on every retry otherwise pins iteration one to a cached point.
+        if seed_point is not None and effective_iteration == 1 and batch_mode and algo_method != "cmaes":
             candidates = np.asarray(candidates, dtype=float)
             if candidates.ndim == 1:
                 candidates = candidates[np.newaxis, :]
@@ -1753,6 +1692,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
             sim_params = param_mgr.quantize_manufacturing(params) if continuous_search else params.copy()
             sim_params = param_mgr.repair_constraints(sim_params)
             attempt_count += 1
+            progress["attempts"] = attempt_count
             journal.append({"record_type": "case_started", "case_id": attempt_count,
                             "iteration": effective_iteration, "params": sim_params.tolist()})
 
@@ -1776,6 +1716,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
                     except Exception as exc:
                         print(f"BO cache-reject registration failed: {exc}")
                     retry_current_iteration = True
+                    progress["cache_rejected"] += 1
                     journal.append({"record_type": "case_finished", "case_id": attempt_count,
                                     "status": "cache_rejected", "source_sim_id": cached_fitness["source_sim_id"]})
                     print(f"[Cache] iter={effective_iteration}, rejected cached BO candidate for {list(cache_key)}")
@@ -1793,6 +1734,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
                 reused.params = sim_params.copy()
                 consecutive_failures = 0
                 reused.source_sim_id = cached_fitness["source_sim_id"]
+                progress["cache_reused"] += 1
                 journal.append({"record_type": "case_finished", "case_id": attempt_count,
                                 "status": "cache_reused", "source_sim_id": reused.source_sim_id,
                                 "cost": float(reused.cost), "stage_index": getattr(reused, "stage_index", None)})
@@ -1832,6 +1774,9 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
                 parameter_vector=sim_params, before_solve=begin_solve,
                 enrich_metrics=enrich_metrics, already_started=True)
             solve_attempts += int(outcome.simulation_attempted)
+            valid_simulations += int(outcome.status == "completed")
+            progress.update(solve_attempts=solve_attempts, valid_simulations=valid_simulations,
+                            total_solve_attempts=solve_attempts + export_solve_attempts)
             if outcome.simulation_attempted:
                 longest_simulation = max(longest_simulation, outcome.duration_seconds)
             if outcome.result_acquired:
@@ -1888,8 +1833,14 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
                 objectives=getattr(fitness, "objectives", []),
                 constraint_violation=getattr(fitness, "constraint_violation", None),
                 bo_diagnostics=bo_diagnostics,
+                sim_time=outcome.duration_seconds,
+                stage=getattr(fitness, "stage_name", ""),
+                sim_id=sim_count,
             )
-            data_logger.log_simulation(effective_iteration, sim_params, freqs, s11, s12, extra_metrics=extra_metrics)
+            # Predictions belong to this proposal, not to the reusable solver trace.
+            log_metrics = {**(extra_metrics or {}), "bo_diagnostics": bo_diagnostics} if bo_diagnostics else extra_metrics
+            data_logger.log_simulation(effective_iteration, sim_params, freqs, s11, s12,
+                                       extra_metrics=log_metrics, sim_id=sim_count)
             raw_fitness_history.append(float(fitness.cost))
             if fitness_trend_enabled and not is_multi_objective:
                 try:
@@ -2054,6 +2005,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
         if round_stage_met and not round_target_met:
             if fitness_calc.advance_stage():
                 stage_advanced = True
+                record_evaluation_target()
                 next_stage = fitness_calc.active_stage
                 algorithm, best_result, rescored_count = restart_stage(
                     config, param_mgr, fitness_calc, algorithm, simulation_cache, adapter,
@@ -2124,6 +2076,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
         for name, val in zip(param_mgr.get_param_names(), best_params):
             print(f"  {name} = {val:.4f}")
 
+    verified_trace = {}
     if opt_config.get("save_best_on_exit", True) and best_params is not None:
         export_params, export_cost, export_result = _revalidate_export_candidate(
             config=config,
@@ -2132,7 +2085,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
             fitness_calc=fitness_calc,
             best_params=best_params,
             executor=executor, case_id=attempt_count + 1, enrich_metrics=enrich_for_parameters,
-            before_solve=begin_export_solve,
+            before_solve=begin_export_solve, verified_trace=verified_trace,
         )
         if export_result is not None:
             best_result = export_result
@@ -2156,22 +2109,47 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
                 print(f"Pareto front plot finalize failed: {exc}")
 
     failed = termination_reason in {"metric_collection_failed", "failure_budget"} or (
-        not simulation_cache and termination_reason not in {"user_stop", "time_budget"})
+        not valid_simulations and best_params is None and termination_reason not in {"user_stop", "time_budget"})
     final_status = "Failed" if failed else ("Completed" if termination_reason in {"max_iters", "target_met"} else "Stopped")
     adapter.last_task_outcome = {
+        **progress,
         "status": final_status, "termination_reason": termination_reason,
         "attempts": attempt_count, "failures": failure_count, "simulations": sim_count,
-        "solve_attempts": solve_attempts,
-        "valid_simulations": len(simulation_cache),
         "best_params": best_params.tolist() if best_params is not None else None,
+        "best_sim_id": int(best_sim_id) if isinstance(best_sim_id, (int, np.integer)) else best_sim_id,
         "best_cost": float(best_cost) if best_params is not None else None,
         "target_met": bool(getattr(best_result, "target_met", False)),
         "export_verified": bool(opt_config.get("save_best_on_exit", True) and best_params is not None),
         "periodic_exports": periodic_exports,
-        "export_verification_solve_attempts": export_solve_attempts,
-        "total_solve_attempts": solve_attempts + export_solve_attempts,
     }
+    selected = None
+    if best_params is not None:
+        if is_multi_objective and best_result is not None:
+            # A final re-solve can differ from both the Pareto archive and the
+            # last evaluation. Keep its objective vector next to its parameters.
+            values = np.asarray(getattr(best_result, "objectives", []), dtype=float)
+            violation = getattr(best_result, "constraint_violation", None)
+            if (values.ndim == 1 and values.size and np.isfinite(values).all()
+                    and violation is not None and np.isfinite(violation)):
+                adapter.last_task_outcome.update(
+                    best_objectives=values.tolist(), best_constraint_violation=float(violation))
+        selected = verified_trace or simulation_cache.get(_simulation_cache_key(best_params, param_mgr, adapter))
+        if selected:
+            adapter.last_task_outcome["best_trace_source"] = (
+                "export_verification" if verified_trace else "history" if selected.get("source_dir") else "search")
+        if selected and callable(getattr(fitness_calc, "summarize_s11_band", None)):
+            adapter.last_task_outcome["best_s11_band"] = fitness_calc.summarize_s11_band(
+                selected["freqs"], selected["s11"])
     if dashboard_writer is not None:
+        dashboard_writer.solve_progress = adapter.last_task_outcome
+        if best_params is not None:
+            # NSGA-II and stage rescoring may select a different source than the
+            # lowest scalar score seen by the incremental dashboard writer.
+            try:
+                if selected is not None:
+                    dashboard_writer.select_representative(selected, best_cost)
+            except Exception as exc:
+                print(f"Dashboard representative update failed: {exc}")
         details = {"target_met": "Target reached", "max_iters": "Optimization finished",
                    "max_simulations": "Max simulations reached", "time_budget": "Time budget reached",
                    "early_stop": "Early stop after no improvement", "user_stop": "Stop requested from dashboard",
@@ -2273,39 +2251,59 @@ def run_single_simulation(config: dict, adapter: HFSSAdapter):
     return True
 
 
+def _prepare_optimization(config):
+    """Resolve constraints, fitness and search options before acquiring an AEDT session."""
+    if not config["parameters"]:
+        raise ValueError("Optimization requires at least one parameter")
+    param_mgr = ParameterManager(config["parameters"])
+
+    target = config["target"]
+    fitness_calc = FitnessCalculator(
+        freq_band=tuple(target["freq_band"]),
+        s11_target=target.get("s11_threshold", -10),
+        s12_target=target.get("s12_threshold", target.get("s21_threshold")),
+        bandwidth_target=target.get("bandwidth_target"),
+        gain_target=target.get("gain_min"),
+        stages=target.get("stages"),
+        objective_mode=target.get("objective_mode", "legacy"),
+        fitness_config=target.get("fitness"),
+        multi_objective_config=target.get("multi_objective"),
+        s11_profile=target.get("s11_profile"),
+        s11_lower_bands=target.get("s11_lower_bands"),
+    )
+
+    algorithm = create_algorithm(config, param_mgr)
+    if fitness_calc.is_multi_objective and not getattr(algorithm, "is_multi_objective", False):
+        raise ValueError("target.multi_objective.enabled=true requires a multi-objective algorithm such as nsga2.")
+    if getattr(algorithm, "is_multi_objective", False) and not fitness_calc.is_multi_objective:
+        raise ValueError("Multi-objective algorithms require target.multi_objective.enabled=true.")
+    return param_mgr, fitness_calc, algorithm
+
+
 def run_task(
     config_source: str | os.PathLike[str] | dict,
     *,
     run_stamp: str | None = None,
     task_output_dir: str | os.PathLike[str] | None = None,
     task_work_dir: str | os.PathLike[str] | None = None,
+    _reserved: RunPaths | None = None,
 ):
     """Run a config-backed task inside the current process."""
     config_path = config_source if not isinstance(config_source, dict) else CONFIG_FILE
-    config = config_source if isinstance(config_source, dict) else load_config(config_source)
+    config = copy.deepcopy(config_source) if isinstance(config_source, dict) else load_config(config_source)
     task_type = validate_task_config(config)
+    paths = _reserved or reserve_run(config, config_path=config_path, run_stamp=run_stamp,
+                                    task_output_dir=task_output_dir, task_work_dir=task_work_dir)
     config["task_type"] = task_type
     if task_type == "opt":
         _apply_default_single_objective_fitness_config(config)
-    task_name = resolve_task_name(config, config_path)
-    opt_config = config.get("optimization", {})
-    resolved_run_stamp = resolve_run_stamp(run_stamp or opt_config.get("run_stamp"))
-    resolved_task_output_dir = task_output_dir or os.environ.get("PY_AEDT_TASK_OUTPUT_DIR") or resolve_task_output_dir(
-        config,
-        run_stamp=resolved_run_stamp,
-        task_name=task_name,
-    )
-    resolved_task_work_dir = task_work_dir or resolve_task_work_dir(
-        config,
-        run_stamp=resolved_run_stamp,
-        task_name=task_name,
-    )
-    opt_config["run_stamp"] = resolved_run_stamp
-    opt_config["task_output_dir"] = str(resolved_task_output_dir)
-    opt_config["work_dir"] = str(resolved_task_work_dir)
-    save_config_snapshot(resolved_task_output_dir, config)
+    opt_config = config.setdefault("optimization", {})
+    opt_config.update(run_stamp=paths.stamp, task_output_dir=str(paths.output), work_dir=str(paths.work))
+    save_config_snapshot(paths.output, config)
 
-    adapter = create_adapter(config, opt_config, task_name)
+    if task_type == "opt":
+        param_mgr, fitness_calc, algorithm = _prepare_optimization(config)
+    adapter = create_adapter(config, opt_config, paths.task)
 
     if not adapter.connect():
         print("Connection failed")
@@ -2321,23 +2319,6 @@ def run_task(
             if isinstance(result, dict) and result.get("status") == "Failed":
                 return 1
         elif task_type == "opt":
-            param_mgr = ParameterManager(config["parameters"])
-
-            target = config["target"]
-            fitness_calc = FitnessCalculator(
-                freq_band=tuple(target["freq_band"]),
-                s11_target=target.get("s11_threshold", -10),
-                s12_target=target.get("s12_threshold", target.get("s21_threshold")),
-                bandwidth_target=target.get("bandwidth_target"),
-                gain_target=target.get("gain_min"),
-                stages=target.get("stages"),
-                objective_mode=target.get("objective_mode", "legacy"),
-                fitness_config=target.get("fitness"),
-                multi_objective_config=target.get("multi_objective"),
-                s11_profile=target.get("s11_profile"),
-                s11_lower_bands=target.get("s11_lower_bands"),
-            )
-
             param_names = [p["name"] for p in config["parameters"]]
             param_units = [p.get("unit", "mm") for p in config["parameters"]]
             param_resolutions = [p.get("resolution") for p in config["parameters"]]
@@ -2345,11 +2326,6 @@ def run_task(
             adapter.config["param_units"] = param_units
             adapter.config["param_resolutions"] = param_resolutions
 
-            algorithm = create_algorithm(config, param_mgr)
-            if fitness_calc.is_multi_objective and not getattr(algorithm, "is_multi_objective", False):
-                raise ValueError("target.multi_objective.enabled=true requires a multi-objective algorithm such as nsga2.")
-            if getattr(algorithm, "is_multi_objective", False) and not fitness_calc.is_multi_objective:
-                raise ValueError("Multi-objective algorithms require target.multi_objective.enabled=true.")
             run_optimization(config, adapter, param_mgr, fitness_calc, algorithm)
             if getattr(adapter, "last_task_outcome", {}).get("status") == "Failed":
                 return 1

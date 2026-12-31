@@ -29,7 +29,10 @@ try:
         task_results_file_name,
     )
     from ..task_config import normalize_task_type
-    from ..result_records import pareto_front_for_json
+    from ..reporting import REASONS, algorithm_details
+    from ..result_records import ADAPTIVE_COLUMNS, COST_COLUMNS, RAW_METRIC_COLUMNS, pareto_front_for_json
+    from ..results import frequency_band_mask
+    from ..core.study import build_study_cases
 except ImportError:  # pragma: no cover
     from output_names import (
         task_dashboard_control_file_name,
@@ -40,7 +43,10 @@ except ImportError:  # pragma: no cover
         task_results_file_name,
     )
     from task_config import normalize_task_type
-    from result_records import pareto_front_for_json
+    from reporting import REASONS, algorithm_details
+    from result_records import ADAPTIVE_COLUMNS, COST_COLUMNS, RAW_METRIC_COLUMNS, pareto_front_for_json
+    from results import frequency_band_mask
+    from core.study import build_study_cases
 
 
 def _format_duration(seconds: float) -> str:
@@ -71,12 +77,8 @@ def _safe_duration_seconds(started_at: Optional[float], finished_at: Optional[fl
 
 
 def _normalize_freqs(freqs: Iterable[float]) -> list[float]:
-    arr = np.asarray(freqs, dtype=float)
-    if arr.size == 0:
-        return []
-    if np.nanmean(arr) > 1000:
-        arr = arr / 1e9
-    return [float(v) for v in arr.tolist()]
+    """Acquired traces and journal records already use GHz, even above 1 THz."""
+    return np.asarray(freqs, dtype=float).tolist()
 
 
 def _normalize_current_params(params: Any) -> dict[str, Any]:
@@ -154,8 +156,10 @@ def _band_worst(
     if band is not None:
         band = list(band)
         if len(band) >= 2:
-            in_band = [pt for pt in points if band[0] <= pt["freq"] <= band[1]]
-            candidates = in_band or points
+            mask = frequency_band_mask([pt["freq"] for pt in points], band[:2])
+            candidates = [pt for pt, keep in zip(points, mask) if keep]
+            if not candidates:
+                return {"value": "N/A", "note": "No samples in target band"}
 
     worst = max(candidates, key=lambda item: item.get(value_key, item.get("s11", float("-inf"))))
     return {
@@ -175,7 +179,9 @@ def _load_jsonl_records(path: Path) -> list[dict[str, Any]]:
             if not line:
                 continue
             try:
-                records.append(json.loads(line))
+                record = json.loads(line)
+                if isinstance(record, dict):
+                    records.append(record)
             except json.JSONDecodeError:
                 continue
     return records
@@ -189,13 +195,50 @@ def _load_csv_rows(path: Path) -> list[dict[str, Any]]:
         return list(csv.DictReader(fp))
 
 
+def _load_optimizer_data(path: Path) -> list[dict[str, Any]]:
+    if path.suffix != ".csv":
+        return _load_jsonl_records(path)
+    records = []
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream)
+        header = next(reader, [])
+        if not {"sim_id", "s_freqs", "s11"}.issubset(header):
+            return records
+        first_curve = header.index("s_freqs")
+        for fields in reader:
+            if len(fields) < len(header):
+                continue
+            # Legacy raw CSV omitted quotes around JSON arrays. Reassemble only
+            # the trailing numeric vectors, never guess at shifted parameter data.
+            row = dict(zip(header[:first_curve], fields[:first_curve]))
+            position = first_curve
+            try:
+                for key in header[first_curve:]:
+                    start = position
+                    cell = fields[position].strip()
+                    if cell.startswith("["):
+                        while not fields[position].rstrip().endswith("]"):
+                            position += 1
+                    position += 1
+                    value = json.loads(",".join(fields[start:position])) if cell else []
+                    if not isinstance(value, list):
+                        raise ValueError("Expected a raw result vector")
+                    row[key] = value
+                if position == len(fields) and len(row["s_freqs"]) == len(row["s11"]):
+                    records.append(row)
+            except (ValueError, IndexError):
+                continue
+    return records
+
+
 def _parse_log_float(row: dict[str, Any], key: str) -> Optional[float]:
     raw = row.get(key)
     if raw in (None, "", "N/A"):
         return None
     try:
-        return float(raw)
-    except Exception:
+        value = float(raw)
+        return value if np.isfinite(value) else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -322,6 +365,92 @@ def _build_params_from_log_row(row: dict[str, Any], param_configs: list[dict[str
     return params
 
 
+def _restore_verified_trace(snapshot: dict, summary: dict, task_dir: Path) -> bool:
+    """Match a committed final export to its parameters, never to a periodic save."""
+    event = _tail_record(task_dir, 2)
+    if not event or (event.get("record_type"), event.get("status"), event.get("case_role")) != (
+            "case_finished", "completed", "export_verification"):
+        return False
+    result, evaluation = event.get("result"), event.get("evaluation")
+    if (not isinstance(result, dict) or not isinstance(evaluation, dict) or evaluation.get("valid") is not True
+            or event.get("params") != summary.get("best_params") or result.get("params") != event.get("params")
+            or evaluation.get("cost") != summary.get("best_cost")
+            or evaluation.get("target_met") != summary.get("target_met")):
+        return False
+    try:
+        axis = np.asarray(result.get("s_freqs"), dtype=float)
+        if axis.ndim != 1 or not axis.size or not np.isfinite(axis).all() or not np.all(np.diff(axis) > 0):
+            return False
+        curves = {}
+        for key in ("s11", "s12"):
+            values = np.asarray(result.get(key) or [], dtype=float)
+            if key == "s12" and not values.size:
+                curves[key] = {"points": []}
+            elif values.shape == axis.shape and np.isfinite(values).all():
+                curves[key] = _curve_points_from_arrays(axis, values, key)
+            else:
+                return False
+    except (TypeError, ValueError, OverflowError):
+        return False
+    for key, curve in curves.items():
+        snapshot.setdefault(key + "Curves", {})["best"] = curve["points"]
+        metric = _band_worst(curve, (snapshot.get("target") or {}).get("freq_band"), key)
+        snapshot.setdefault("metrics", {})["best_" + key] = {**metric, "unit": "dB"}
+    return True
+
+
+def apply_optimization_summary(snapshot: dict, summary: dict, *, task_dir: Optional[Path] = None) -> dict:
+    """Distinguish successful new solves from imported points, cache hits and exports."""
+    if not isinstance(summary, dict) or snapshot.get("task_type", "opt") != "opt":
+        return snapshot
+    attempts, valid = summary.get("solve_attempts"), summary.get("valid_simulations")
+    runtime = snapshot.get("runtime")
+    if isinstance(runtime, dict):
+        for key in ("cache_reused", "cache_rejected", "export_verification_solve_attempts", "total_solve_attempts"):
+            value = summary.get(key)
+            if type(value) is int and value >= 0:
+                runtime[key] = value
+    reason = summary.get("termination_reason")
+    if isinstance(reason, str) and reason in REASONS:
+        snapshot["termination_label"] = REASONS[reason]
+    if (isinstance(runtime, dict) and type(attempts) is int and type(valid) is int
+            and 0 <= valid <= attempts):
+        # Older summaries counted preloaded observations as valid simulations.
+        if "history_loaded" not in summary and (snapshot.get("algorithm") or {}).get("history_loaded"):
+            valid = min(attempts, len(snapshot.get("fitnessHistory") or []))
+        maximum = runtime.get("max_simulations")
+        fraction = min(1.0, attempts / maximum) if type(maximum) is int and maximum > 0 else None
+        runtime.update(completed_simulations=valid, failed_simulations=attempts-valid,
+                       processed_simulations=attempts, progress_fraction=fraction,
+                       progress_percent=None if fraction is None else 100 * fraction)
+    params = summary.get("best_params")
+    rows = snapshot.get("parameters")
+    if (isinstance(params, list) and isinstance(rows, list) and params and len(params) == len(rows)
+            and all(isinstance(row, dict) and isinstance(row.get("name"), str) for row in rows)
+            and all(type(number) in (int, float) and np.isfinite(number) for number in params)):
+        previous = snapshot.get("selection") or {}
+        verified = summary.get("export_verified") is True
+        if task_dir is None:
+            source = summary.get("best_trace_source")
+        else:
+            source = previous.get("trace_source") if isinstance(previous, dict) else None
+            if verified and source != "export_verification" and _restore_verified_trace(snapshot, summary, task_dir):
+                source = "export_verification"
+        snapshot["selection"] = {
+            "params": dict(zip((row["name"] for row in rows), params)),
+            "target_met": summary.get("target_met"),
+            "export_verified": summary.get("export_verified"),
+            "sim_id": summary.get("best_sim_id"),
+            "trace_source": source,
+        }
+        objectives = summary.get("best_objectives")
+        violation = summary.get("best_constraint_violation")
+        if (isinstance(objectives, list) and objectives
+                and all(type(v) in (float, int) and np.isfinite(v) for v in [*objectives, violation])):
+            snapshot["selection"].update(objectives=objectives, constraint_violation=violation)
+    return snapshot
+
+
 def build_dashboard_snapshot(
     *,
     config: dict[str, Any],
@@ -343,8 +472,13 @@ def build_dashboard_snapshot(
     control: Optional[dict[str, Any]] = None,
     best_pointing_curve: Optional[dict[str, Any]] = None,
     last_pointing_curve: Optional[dict[str, Any]] = None,
+    optimization_summary: Optional[dict[str, Any]] = None,
+    rebuild_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     target = config.get("target", {})
+    active_target = (optimization_summary or {}).get("evaluation_target")
+    if isinstance(active_target, dict):
+        target = {**target, **active_target}
     param_configs = config.get("parameters", [])
     algorithm = config.get("algorithm", {})
     simulator = config.get("simulator", {})
@@ -395,7 +529,7 @@ def build_dashboard_snapshot(
     if isinstance(max_simulations, int) and max_simulations > 0:
         progress_fraction = min(max(completed_simulations / max_simulations, 0.0), 1.0)
 
-    return {
+    snapshot = {
         "title": f"{config.get('name', 'task')} Optimization Dashboard",
         "subtitle": "Live snapshot from optimization logs",
         "meta": {
@@ -438,7 +572,7 @@ def build_dashboard_snapshot(
             "last_sim_runtime_display": _format_duration(last_sim_runtime_seconds) if last_sim_runtime_seconds is not None else "N/A",
         },
         "algorithm": {
-            "method": algorithm.get("method"),
+            **algorithm_details(config),
             "population_size": algorithm.get("population_size"),
             "max_iterations": algorithm.get("max_iterations"),
             "max_simulations": max_simulations,
@@ -464,6 +598,17 @@ def build_dashboard_snapshot(
                 "value": last_s12_metric["value"],
                 "unit": "dB",
                 "note": last_s12_metric["note"],
+            },
+            "best_fitness": {
+                "value": min((item["fitness"] for item in fitness_history
+                              if item.get("fitness") is not None), default=best_cost),
+                "unit": "cost",
+                "note": "历史最低分",
+            },
+            "current_fitness": {
+                "value": current_fitness,
+                "unit": "cost",
+                "note": "最近一次有效评价",
             },
             "fitness": {
                 "value": current_fitness if current_fitness is not None else best_cost,
@@ -509,6 +654,7 @@ def build_dashboard_snapshot(
         "paretoFront": pareto_front,
         "events": events,
     }
+    return apply_optimization_summary(snapshot, optimization_summary, task_dir=rebuild_dir)
 
 
 def _derive_dashboard_target(config: dict[str, Any], task_type: str) -> dict[str, Any]:
@@ -598,6 +744,8 @@ def _build_task_dashboard_snapshot(
     status: Optional[dict[str, Any]],
     started_at: Optional[float],
     max_simulations: Optional[int],
+    completed_count: int,
+    failed_count: int,
     current_sim_started_at: Optional[float] = None,
     last_sim_duration: Optional[float] = None,
     finished_at: Optional[float] = None,
@@ -637,6 +785,16 @@ def _build_task_dashboard_snapshot(
         best_pointing_curve={"points": []},
         last_pointing_curve={"points": []},
     )
+    # sim_id is an identity, not a success count. Failed attempts also consume a point.
+    processed = completed_count + failed_count
+    fraction = min(1.0, processed / max_simulations) if max_simulations else None
+    snapshot["runtime"].update(
+        completed_simulations=completed_count,
+        failed_simulations=failed_count,
+        processed_simulations=processed,
+        progress_fraction=fraction,
+        progress_percent=None if fraction is None else 100 * fraction,
+    )
     snapshot["task_type"] = task_type
     snapshot["title"] = _task_dashboard_title(config, task_type)
     snapshot["subtitle"] = "Live snapshot from task progress"
@@ -667,6 +825,8 @@ class TaskDashboardStateWriter:
         self.control_path = self.task_output_dir / task_dashboard_control_file_name(self.task_type)
         self.started_at = time.time()
         self.max_simulations = int(max_simulations) if max_simulations else 0
+        self.completed_count = 0
+        self.failed_count = 0
         self.best_metric: Optional[float] = None
         self.current_metric: Optional[float] = None
         self.best_curve: dict[str, Any] = {"points": []}
@@ -712,6 +872,13 @@ class TaskDashboardStateWriter:
         self.status = {"label": "Running", "tone": "running", "detail": detail_text or "Simulation in progress"}
         self._write_snapshot()
 
+    def record_failure(self, *, sim_id: int) -> None:
+        self.failed_count += 1
+        self.current_sim_started_at = None
+        self.append_event(f"Simulation {sim_id} failed", "warning")
+        self.status = {"label": "Running", "tone": "running", "detail": f"Simulation {sim_id} failed"}
+        self._write_snapshot()
+
     def record_result(
         self,
         *,
@@ -738,6 +905,7 @@ class TaskDashboardStateWriter:
         }
         if isinstance(self.current.get("params"), dict):
             self.current["params"] = _normalize_current_params(self.current["params"])
+        self.completed_count += 1
         self.current_metric = metric_value
         self.last_curve = _curve_points_from_arrays(freqs, s11, "s11")
         self.last_s12_curve = _curve_points_from_arrays(freqs, s12 if s12 is not None else [], "s12")
@@ -752,7 +920,7 @@ class TaskDashboardStateWriter:
         self._write_snapshot()
 
     def finalize(self, status: str = "Completed", detail: str = "") -> None:
-        tone = "success" if status.lower() == "completed" else "paused"
+        tone = {"completed": "success", "failed": "failed"}.get(status.lower(), "paused")
         self.status = {"label": status, "tone": tone, "detail": detail}
         self.finished_at = time.time()
         self.current_sim_started_at = None
@@ -774,6 +942,8 @@ class TaskDashboardStateWriter:
             status=self.status,
             started_at=self.started_at,
             max_simulations=self.max_simulations,
+            completed_count=self.completed_count,
+            failed_count=self.failed_count,
             current_sim_started_at=self.current_sim_started_at,
             last_sim_duration=self.last_sim_duration,
             finished_at=self.finished_at,
@@ -794,6 +964,7 @@ class DashboardStateWriter:
         self.control_path = self.task_output_dir / task_dashboard_control_file_name(self.task_type)
         self.started_at = time.time()
         self.best_cost = float("inf")
+        self.solve_progress: dict[str, Any] = {}
         self.current_fitness: Optional[float] = None
         self.best_curve: dict[str, Any] = {"points": []}
         self.last_curve: dict[str, Any] = {"points": []}
@@ -818,6 +989,8 @@ class DashboardStateWriter:
         return bool(self._load_control().get("stop_requested", False))
 
     def request_stop(self, reason: str = "user_request") -> dict[str, Any]:
+        if self.finished_at is not None:
+            return self._load_control()
         control = {
             "stop_requested": True,
             "reason": reason,
@@ -921,8 +1094,17 @@ class DashboardStateWriter:
 
         self._write_snapshot()
 
+    def select_representative(self, result: dict[str, Any], cost: float) -> None:
+        """Keep the latest trace separate from the point selected after batch scoring."""
+        self.best_cost = float(cost)
+        self.best_curve = _curve_points_from_arrays(result["freqs"], result["s11"], "s11")
+        s12 = result.get("s12")
+        self.best_s12_curve = _curve_points_from_arrays(result["freqs"], [] if s12 is None else s12, "s12")
+        far_field = (result.get("extra_metrics") or {}).get("far_field")
+        self.best_pointing_curve = _curve_points_from_far_field(far_field, "pointing_error_deg")
+
     def finalize(self, status: str = "Completed", detail: str = "") -> None:
-        tone = "success" if status.lower() == "completed" else "paused"
+        tone = {"completed": "success", "failed": "failed"}.get(status.lower(), "paused")
         self.update_status(status, tone=tone, detail=detail)
         self.finished_at = time.time()
         self.current_sim_started_at = None
@@ -945,6 +1127,7 @@ class DashboardStateWriter:
             last_pointing_curve=self.last_pointing_curve,
             current_fitness=self.current_fitness,
             best_cost=self.best_cost if self.best_cost != float("inf") else None,
+            optimization_summary=self.solve_progress,
             fitness_history=self.fitness_history,
             events=self.events,
             status=self.status,
@@ -964,25 +1147,97 @@ def _simulation_rows(data_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [row for row in data_rows if row.get("record_type") != "far_field_meta" and row.get("sim_id") not in (None, "")]
 
 
+def _tail_record(task_dir: Path, offset: int) -> Optional[dict[str, Any]]:
+    """Read one complete record from the end, even when a trace spans many blocks."""
+    try:
+        with (task_dir / "cases.jsonl").open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            if size == 0:
+                return None
+            window = 4096
+            while True:
+                start = max(0, size - window)
+                stream.seek(start)
+                tail = stream.read(size - start).rstrip()
+                if not start or tail.count(b"\n") >= offset:
+                    break
+                window *= 2
+        event = json.loads(tail.rsplit(b"\n", offset)[-offset])
+    except (OSError, ValueError, IndexError):
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def read_terminal_event(task_dir: Path) -> Optional[dict[str, Any]]:
+    """Only the final journal record commits a run."""
+    event = _tail_record(task_dir, 1)
+    if (isinstance(event, dict) and event.get("record_type") == "task_finished"
+            and event.get("status") in {"Completed", "Failed", "Stopped"}):
+        return event
+    return None
+
+
+def _task_counts(task_dir: Path, raw_count: int, summary: dict) -> tuple[int, int]:
+    """Count actual attempts, preserving successful resumed or reused sweep points."""
+    completed = failed = 0
+    path = task_dir / "cases.jsonl"
+    if path.is_file():
+        with path.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("record_type") in {"case_finished", "case_restore_failed"}:
+                    completed += event.get("status") == "completed"
+                    failed += event.get("status") == "failed"
+    failed_in_summary = summary.get("failed_points", summary.get("failed_samples", 0))
+    if isinstance(failed_in_summary, list):
+        failed_in_summary = len(failed_in_summary)
+    if isinstance(failed_in_summary, int):
+        failed = max(failed, failed_in_summary)
+    return max(completed, raw_count), failed
+
+
+def _planned_points(study: dict, summary: dict) -> Optional[int]:
+    total = summary.get("total_points")
+    if isinstance(total, int) and total > 0:
+        return total
+    try:
+        return len(build_study_cases(study))
+    except (TypeError, KeyError, ValueError):
+        return None  # Legacy or incomplete config, do not invent a denominator.
+
+
+def _sweep_metric(row: dict[str, Any]) -> Optional[float]:
+    summary = row.get("sweep_summary")
+    if not isinstance(summary, dict):
+        return None
+    return _parse_log_float(summary, "s11_worst_db")
+
+
 def _rebuild_sweep_snapshot(
     *,
     task_dir: Path,
     config: dict[str, Any],
     control: dict[str, Any],
+    status: dict[str, Any],
+    summary_data: dict[str, Any],
     run_started_at: Optional[float],
     finished_at: Optional[float],
 ) -> dict[str, Any]:
     data_rows = _simulation_rows(_load_jsonl_records(task_dir / task_data_file_name("sweep", "jsonl")))
-    total_points = len(data_rows)
+    study = config.get("study", {})
+    total_points = _planned_points(study, summary_data)
+    complete, failed = _task_counts(task_dir, len(data_rows), summary_data)
     best_row = None
     best_metric = None
     history: list[dict[str, Any]] = []
     for row in data_rows:
-        summary = row.get("sweep_summary", {}) if isinstance(row.get("sweep_summary"), dict) else {}
-        metric = summary.get("s11_worst_db")
-        try:
-            metric_value = float(metric)
-        except Exception:
+        metric_value = _sweep_metric(row)
+        if metric_value is None:
             continue
         history.append({"sim_id": int(row["sim_id"]), "iter_id": int(row["sim_id"]), "fitness": metric_value})
         if best_metric is None or metric_value < best_metric:
@@ -993,8 +1248,7 @@ def _rebuild_sweep_snapshot(
     current = {}
     current_metric = None
     if last_row is not None:
-        summary = last_row.get("sweep_summary", {}) if isinstance(last_row.get("sweep_summary"), dict) else {}
-        current_metric = summary.get("s11_worst_db")
+        current_metric = _sweep_metric(last_row)
         current = {
             "sim_id": int(last_row["sim_id"]),
             "iter_id": int(last_row["sim_id"]),
@@ -1017,7 +1271,9 @@ def _rebuild_sweep_snapshot(
         best_metric=best_metric,
         fitness_history=history,
         events=[],
-        status={"label": "Completed", "tone": "success", "detail": "Snapshot rebuilt from sweep outputs"},
+        status=status,
+        completed_count=complete,
+        failed_count=failed,
         started_at=run_started_at,
         max_simulations=total_points,
         finished_at=finished_at,
@@ -1030,29 +1286,40 @@ def _rebuild_val_snapshot(
     task_dir: Path,
     config: dict[str, Any],
     control: dict[str, Any],
+    status: dict[str, Any],
+    summary_data: dict[str, Any],
     run_started_at: Optional[float],
     finished_at: Optional[float],
 ) -> dict[str, Any]:
     data_rows = _simulation_rows(_load_jsonl_records(task_dir / task_data_file_name("val", "jsonl")))
     summary_rows = _load_csv_rows(task_dir / task_results_file_name("val"))
-    raw_by_case = {row.get("case_name"): row for row in data_rows}
-    best_case_name = None
+    complete, failed = _task_counts(task_dir, max(len(data_rows), len(summary_rows)), summary_data)
+    # Display names can repeat. Never use the last record for an ambiguous identity.
+    raw_by_id = {}
+    for row in data_rows:
+        sim_id = int(row["sim_id"])
+        raw_by_id[sim_id] = row if sim_id not in raw_by_id else None
+    best_id = None
     best_metric = None
     history: list[dict[str, Any]] = []
     for row in summary_rows:
-        case_name = row.get("case_name")
         cost = _parse_log_float(row, "cost")
         sim_id = _parse_log_float(row, "sim_id")
-        if case_name in (None, "") or cost is None or sim_id is None:
+        if cost is None or sim_id is None or not sim_id.is_integer():
             continue
         history.append({"sim_id": int(sim_id), "iter_id": int(sim_id), "fitness": cost})
         if best_metric is None or cost < best_metric:
             best_metric = cost
-            best_case_name = case_name
+            best_id = int(sim_id)
 
     last_row = data_rows[-1] if data_rows else None
-    last_summary = summary_rows[-1] if summary_rows else {}
-    best_row = raw_by_case.get(best_case_name) if best_case_name else None
+    last_id = int(last_row["sim_id"]) if last_row else None
+    last_summary = next((row for row in reversed(summary_rows)
+                         if last_id is not None and _parse_log_float(row, "sim_id") == last_id), {})
+    best_row = raw_by_id.get(best_id)
+    events = []
+    if best_id is not None and best_row is None:
+        events.append({"severity": "warning", "message": "Cannot uniquely match the best case to its raw curve"})
     current = {}
     current_metric = _parse_log_float(last_summary, "cost")
     if last_row is not None:
@@ -1077,26 +1344,57 @@ def _rebuild_val_snapshot(
         current_metric=current_metric,
         best_metric=best_metric,
         fitness_history=history,
-        events=[],
-        status={"label": "Completed", "tone": "success", "detail": "Snapshot rebuilt from validation outputs"},
+        events=events,
+        status=status,
         started_at=run_started_at,
-        max_simulations=len(data_rows),
+        max_simulations=len(config.get("cases") or []) or (last_row or {}).get("case_count"),
+        completed_count=complete,
+        failed_count=failed,
         finished_at=finished_at,
         control=control,
     )
+
+
+def _history_numbers(row, columns, prefix=""):
+    return {key.removeprefix(prefix): number for key in columns
+            if (number := _parse_log_float(row, key)) is not None}
+
+
+def _opt_record_id(row):
+    """Ignore metadata and incomplete CSV/JSONL tails during a concurrent write."""
+    value = row.get("sim_id")
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    try:
+        number = int(value)
+        return number if number > 0 else None
+    except ValueError:
+        return None
+
+
+def _best_logged_row(rows, summary, param_configs):
+    """Use the final representative when available, including staged and Pareto runs."""
+    params = summary.get("best_params")
+    names = [item.get("name") for item in param_configs]
+    best_id = summary.get("best_sim_id")
+    if isinstance(params, list) and params and len(params) == len(names):
+        # The same sim_id may also occur in imported history. Require the actual
+        # parameter vector to match before using any local curve for that point.
+        matches = [row for row in rows if [_parse_log_float(row, key) for key in names] == params]
+        if best_id is not None:
+            matches = [row for row in matches if _opt_record_id(row) == best_id]
+        return matches[0] if len(matches) == 1 else None
+    return min(rows, key=lambda row: _parse_log_float(row, "cost"), default=None)
 
 
 def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str, Any]]:
     """Rebuild a dashboard snapshot from existing output files."""
     task_dir = Path(task_output_dir)
     config_path = task_dir / "config.json"
-    config = None
-    task_type = "opt"
-    if config_path.exists():
-        with config_path.open("r", encoding="utf-8") as fp:
-            config = json.load(fp)
-        if isinstance(config, dict):
-            task_type = normalize_task_type(config)
+    config = _load_json(config_path)
+    if not isinstance(config, dict):
+        return None
+    task_type = normalize_task_type(config)
     log_path = _first_existing_path(
         task_dir,
         [task_history_file_name(task_type), "history.csv", "log.csv"],
@@ -1109,40 +1407,54 @@ def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str
         task_dir,
         [task_pareto_front_file_name(task_type, "json"), "pareto_front.json"],
     )
-    summary_path = task_dir / "summary.json"
+    summary_path = _first_existing_path(task_dir, ["optimization_summary.json", "summary.json"]
+                                       if task_type == "opt" else ["summary.json"])
     control_path = _first_existing_path(
         task_dir,
         [task_dashboard_control_file_name(task_type), "dashboard_control.json"],
     )
 
-    if config is None:
-        return None
-
     summary_data = _load_json(summary_path)
+    if not isinstance(summary_data, dict):
+        summary_data = {}
+    event = read_terminal_event(task_dir) or {}
+    label = event.get("status") or summary_data.get("status")
+    terminal = label in {"Completed", "Stopped", "Failed"}
+    if not terminal:
+        label = "Incomplete" if data_path.exists() or log_path.exists() or (task_dir / "cases.jsonl").exists() else "Waiting"
+    status = {
+        "label": label,
+        "tone": {"Completed": "success", "Failed": "failed"}.get(label, "paused"),
+        "detail": (event.get("reason") or summary_data.get("termination_reason") or "根据终态记录恢复")
+                  if terminal else "等待任务状态，尚无最终结果",
+    }
     control_data = _load_json(control_path)
     control = control_data if isinstance(control_data, dict) else {}
 
     existing_files = [path for path in (config_path, log_path, data_path, pareto_front_path, summary_path) if path.exists()]
     run_started_at = min((path.stat().st_mtime for path in existing_files), default=None)
-    finished_at = max((path.stat().st_mtime for path in existing_files), default=None)
+    finished_at = None
 
-    if isinstance(summary_data, dict):
-        try:
-            if summary_data.get("start_time"):
-                run_started_at = datetime.fromisoformat(summary_data["start_time"]).timestamp()
-        except Exception:
-            pass
-        try:
-            if summary_data.get("end_time"):
-                finished_at = datetime.fromisoformat(summary_data["end_time"]).timestamp()
-        except Exception:
-            pass
+    try:
+        if summary_data.get("start_time"):
+            run_started_at = datetime.fromisoformat(summary_data["start_time"]).timestamp()
+    except (TypeError, ValueError, OSError, OverflowError):
+        pass
+    try:
+        if event.get("finished_at_unix"):
+            finished_at = float(event["finished_at_unix"])
+        elif terminal and summary_data.get("end_time"):
+            finished_at = datetime.fromisoformat(summary_data["end_time"]).timestamp()
+    except (TypeError, ValueError, OSError, OverflowError):
+        pass
 
     if task_type == "sweep":
         return _rebuild_sweep_snapshot(
             task_dir=task_dir,
             config=config,
             control=control,
+            status=status,
+            summary_data=summary_data,
             run_started_at=run_started_at,
             finished_at=finished_at,
         )
@@ -1152,6 +1464,8 @@ def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str
             task_dir=task_dir,
             config=config,
             control=control,
+            status=status,
+            summary_data=summary_data,
             run_started_at=run_started_at,
             finished_at=finished_at,
         )
@@ -1159,15 +1473,17 @@ def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str
     target = config.get("target", {})
     param_configs = config.get("parameters", [])
     is_multi_objective = _is_multi_objective_config(target)
-    log_rows = _load_csv_rows(log_path)
-    data_rows = _load_jsonl_records(data_path)
+    log_rows = [row for row in _load_csv_rows(log_path)
+                if _opt_record_id(row) is not None and str(row.get("iter", "")).isascii()
+                and str(row.get("iter", "")).isdigit() and _parse_log_float(row, "cost") is not None]
+    data_rows = [row for row in _load_optimizer_data(data_path) if _opt_record_id(row) is not None]
     pareto_front = _load_json(pareto_front_path) if is_multi_objective else []
     if not isinstance(pareto_front, list):
         pareto_front = []
 
     if not log_rows and not data_rows:
         return build_dashboard_snapshot(
-            config=config,
+            config=config, optimization_summary=summary_data, rebuild_dir=task_dir,
             current={},
             best_curve={"points": []},
             last_curve={"points": []},
@@ -1177,7 +1493,7 @@ def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str
             best_cost=None,
             fitness_history=[],
             events=[],
-            status={"label": "Running", "tone": "running", "detail": "Waiting for first simulation"},
+            status=status,
             started_at=run_started_at,
             pareto_front=pareto_front,
             finished_at=finished_at,
@@ -1186,36 +1502,11 @@ def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str
             last_pointing_curve={"points": []},
         )
 
-    data_by_sim_id = {
-        int(row.get("sim_id")): row
-        for row in data_rows
-        if row.get("sim_id") not in (None, "")
-    }
-
-    best_row = None
-    representative_row = None
+    data_by_sim_id = {_opt_record_id(row): row for row in data_rows}
     current_log_row = log_rows[-1] if log_rows else None
-
-    if is_multi_objective:
-        valid_rows = [row for row in log_rows if _extract_objectives(row) or _parse_log_float(row, "constraint_violation") is not None]
-        if valid_rows:
-            representative_row = valid_rows[-1]
-            best_row = representative_row
-            current_log_row = representative_row
-    elif log_rows:
-        scored_rows = []
-        for row in log_rows:
-            cost = _parse_log_float(row, "cost")
-            sim_id = row.get("sim_id")
-            if cost is None or sim_id in (None, ""):
-                continue
-            scored_rows.append((cost, int(sim_id), row))
-        if scored_rows:
-            _, _, best_row = min(scored_rows, key=lambda item: item[0])
-
-    current_row = None
-    if current_log_row and current_log_row.get("sim_id") not in (None, ""):
-        current_row = data_by_sim_id.get(int(current_log_row["sim_id"]))
+    current_row = data_by_sim_id.get(_opt_record_id(current_log_row)) if current_log_row else (
+        data_rows[-1] if data_rows else None)
+    best_row = _best_logged_row(log_rows, summary_data, param_configs)
 
     def _extract_curve(row: Optional[dict[str, Any]], value_key: str = "s11") -> dict[str, Any]:
         if not row:
@@ -1234,46 +1525,49 @@ def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str
 
     fitness_history = []
     for row in log_rows:
-        sim_id = row.get("sim_id")
-        iter_id = row.get("iter")
-        cost = _parse_log_float(row, "cost")
-        if sim_id in (None, "") or iter_id in (None, "") or cost is None:
-            continue
-        item = {
-            "sim_id": int(sim_id),
-            "iter_id": int(iter_id),
-            "fitness": cost,
-        }
-        if is_multi_objective:
-            item["constraint_violation"] = _parse_log_float(row, "constraint_violation")
-            item["objectives"] = _extract_objectives(row)
-        fitness_history.append(item)
+        sim_id = _opt_record_id(row)
+        extra = _dashboard_extra_metrics(data_by_sim_id.get(sim_id, {}))
+        if "bo_diagnostics" not in extra and row.get("bo_phase"):
+            # CSV traces only contain arrays. Keep the proposal metadata in history
+            # so that replay also works without the optional raw trace file.
+            try:
+                diagnostics = json.loads(row.get("bo_diagnostics") or "null")
+            except (ValueError, TypeError):
+                diagnostics = None
+            if not isinstance(diagnostics, dict):
+                diagnostics = {"phase": row["bo_phase"], **{
+                    key: _parse_log_float(row, "bo_" + key) for key in ("pred_mean", "pred_std", "abs_error")}}
+            extra["bo_diagnostics"] = diagnostics
+        fitness_history.append({
+            "sim_id": sim_id,
+            "iter_id": int(row["iter"]),
+            "fitness": _parse_log_float(row, "cost"),
+            "component_costs": _history_numbers(row, COST_COLUMNS),
+            "raw_metrics": _history_numbers(row, RAW_METRIC_COLUMNS),
+            "extra_metrics": extra,
+            "constraint_violation": _parse_log_float(row, "constraint_violation"),
+            "objectives": _extract_objectives(row),
+        })
 
     current = {}
     current_fitness = None
     last_sim_duration = None
     if current_log_row:
-        current_sim_id = int(current_log_row.get("sim_id")) if current_log_row.get("sim_id") not in (None, "") else None
-        params = {}
-        if current_row and isinstance(current_row.get("params"), dict):
-            params = current_row.get("params", {})
-        elif isinstance(current_log_row, dict):
+        params = (current_row or {}).get("params")
+        if not isinstance(params, dict):
             params = _build_params_from_log_row(current_log_row, param_configs)
         current = {
-            "sim_id": current_sim_id,
-            "iter_id": int(current_log_row.get("iter")) if current_log_row.get("iter") not in (None, "") else None,
-            "stage": "final",
+            **fitness_history[-1],
+            "stage": current_log_row.get("stage") or "final",
             "checkpoint": str(current_log_row.get("checkpoint", "")).strip().lower() == "true",
             "params": params,
+            "adaptive_scales": _history_numbers(current_log_row, ADAPTIVE_COLUMNS, "adaptive_"),
         }
-        if is_multi_objective:
-            current["objectives"] = _extract_objectives(current_log_row)
-            current["constraint_violation"] = _parse_log_float(current_log_row, "constraint_violation")
-        current_fitness = _parse_log_float(current_log_row, "cost")
+        current_fitness = current["fitness"]
         last_sim_duration = _parse_log_float(current_log_row, "sim_time")
 
     return build_dashboard_snapshot(
-        config=config,
+        config=config, optimization_summary=summary_data, rebuild_dir=task_dir,
         current=current,
         best_curve=_extract_curve(best_row, "s11"),
         last_curve=_extract_curve(current_row, "s11"),
@@ -1283,7 +1577,7 @@ def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str
         best_cost=_parse_log_float(best_row, "cost") if best_row else None,
         fitness_history=fitness_history,
         events=[],
-        status={"label": "Completed", "tone": "success", "detail": "Snapshot rebuilt from run outputs"},
+        status=status,
         started_at=run_started_at,
         pareto_front=pareto_front,
         last_sim_duration=last_sim_duration,

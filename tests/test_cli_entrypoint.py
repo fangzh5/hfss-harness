@@ -1,4 +1,5 @@
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -105,8 +106,7 @@ class CliEntrypointTest(unittest.TestCase):
         )
 
     def test_cli_reexecs_cmaes_runs_into_project_venv_when_current_python_lacks_deps(self):
-        temp_dir = ROOT / "temp" / self._testMethodName
-        temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config_path = temp_dir / "config.json"
         config_path.write_text(
             json.dumps(
@@ -162,8 +162,7 @@ class CliEntrypointTest(unittest.TestCase):
         self.assertFalse(run_task.called)
 
     def test_cli_reexecs_bo_runs_into_project_venv_when_current_python_lacks_deps(self):
-        temp_dir = ROOT / "temp" / self._testMethodName
-        temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config_path = temp_dir / "config.json"
         config_path.write_text(
             json.dumps(
@@ -219,13 +218,13 @@ class CliEntrypointTest(unittest.TestCase):
         self.assertFalse(run_task.called)
 
     def test_cli_launches_dashboard_and_task_runner(self):
-        temp_dir = ROOT / "temp" / self._testMethodName
-        temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config_path = temp_dir / "config.json"
         config_path.write_text(
             json.dumps(
                 {
                     "name": "demo_opt",
+                    "output": {"output_dir": str(temp_dir / "runs")},
                     "task_type": "opt",
                     "launch": {
                         "dashboard": True,
@@ -263,13 +262,13 @@ class CliEntrypointTest(unittest.TestCase):
         fake_log_fp.close.assert_called_once()
 
     def test_cli_launches_dashboard_for_sweep_runs(self):
-        temp_dir = ROOT / "temp" / self._testMethodName
-        temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config_path = temp_dir / "config.json"
         config_path.write_text(
             json.dumps(
                 {
                     "name": "demo_sweep",
+                    "output": {"output_dir": str(temp_dir / "runs")},
                     "task_type": "sweep",
                     "launch": {
                         "dashboard": True,

@@ -141,16 +141,15 @@ def test_invalid_save_interval_rejected_before_task_launch(tmp_path, value):
 
 
 @pytest.mark.parametrize("close_desktop", [True, False])
-def test_finished_optimization_disconnect_does_not_fit_or_save_work_model(monkeypatch, close_desktop):
+def test_finished_optimization_disconnect_does_not_fit_or_save_work_model(monkeypatch, close_desktop, owned_desktop):
     adapter = HFSSAdapter({"close_desktop": close_desktop, "close_projects": True})
     adapter._optimization_finished = True
     calls = []
     adapter.app = SimpleNamespace(
         modeler=SimpleNamespace(fit_all=lambda: pytest.fail("view changed after optimization")),
         save_project=lambda: pytest.fail("work model saved after optimization"),
-        close_desktop=lambda: calls.append("close") or True,
-        release_desktop=lambda **kw: calls.append(kw) or True)
-    monkeypatch.setattr("optimizer.adapters.hfss_adapter.time.sleep", lambda seconds: None)
+    )
+    owned_desktop(adapter, calls)
     monkeypatch.setattr(adapter, "_cleanup_temp_copy", lambda: calls.append("cleanup"))
     adapter.disconnect()
-    assert calls == (["close", "cleanup"] if close_desktop else [{"close_projects": True, "close_desktop": False}, "cleanup"])
+    assert calls == (["close", "cleanup"] if close_desktop else ["project", "detach", "cleanup"])
