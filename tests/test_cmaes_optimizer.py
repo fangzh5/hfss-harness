@@ -57,7 +57,9 @@ def test_constructor_uses_center_local_sigma_and_quiet_bounded_options(fake_cma)
     assert strategy.options["verbose"] < 0
     assert strategy.options["verb_disp"] == 0
     assert strategy.options["verb_log"] == 0
-    assert strategy.options["seed"] == 17
+    # The local generator owns the configured seed. pycma's global reseed is off.
+    assert np.isnan(strategy.options["seed"])
+    np.testing.assert_array_equal(strategy.options["randn"](3, 2), np.random.RandomState(17).randn(3, 2))
     np.testing.assert_allclose(optimizer.get_best(), [15.0, 1.0])
     np.testing.assert_allclose(optimizer.suggest(), [15.0, 1.0])
     assert optimizer.name == "CMA-ES"

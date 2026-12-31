@@ -20,9 +20,12 @@ class NSGA2Optimizer(OptimizationAlgorithm):
         eta_m: float = 20.0,
         initial_population: np.ndarray | None = None,
         constraint_strategy: str = "constraint_domination",
+        rng=None,
     ):
-        super().__init__(bounds, pop_size)
-        self.pop_size = int(pop_size)
+        super().__init__(bounds, pop_size, rng=rng)
+        if type(pop_size) is not int or pop_size < 2:
+            raise ValueError("NSGA-II requires a population of at least 2")
+        self.pop_size = pop_size
         self.n_dims = len(bounds)
         self.crossover_prob = float(crossover_prob)
         self.mutation_prob = (
@@ -63,7 +66,7 @@ class NSGA2Optimizer(OptimizationAlgorithm):
 
         population = np.zeros((self.pop_size, self.n_dims), dtype=float)
         for dim, (low, high) in enumerate(self.bounds):
-            population[:, dim] = np.random.uniform(low, high, self.pop_size)
+            population[:, dim] = self._rng.uniform(low, high, self.pop_size)
         return population
 
     @property
@@ -84,18 +87,16 @@ class NSGA2Optimizer(OptimizationAlgorithm):
 
     def _extract_batch(self, fitness_results: List):
         params = np.zeros((self.pop_size, self.n_dims), dtype=float)
-        objectives = []
         constraint_violations = np.zeros(self.pop_size, dtype=float)
         source_sim_ids = np.full(self.pop_size, -1, dtype=int)
         by_idx = {}
         for result in fitness_results:
             idx = getattr(result, "individual_idx", None)
-            if idx is None or idx >= self.pop_size:
+            if idx is None or not 0 <= idx < self.pop_size:
                 continue
             if not hasattr(result, "params"):
                 continue
             params[idx] = np.asarray(result.params, dtype=float)
-            objectives.append(np.asarray(getattr(result, "objectives", []), dtype=float))
             constraint_violations[idx] = float(getattr(result, "constraint_violation", 0.0))
             source_sim_ids[idx] = int(getattr(result, "source_sim_id", -1) or -1)
             if not getattr(result, "valid", True):
@@ -146,31 +147,43 @@ class NSGA2Optimizer(OptimizationAlgorithm):
             return self._lexicographic_better(obj_a, obj_b)
         return np.all(obj_a <= obj_b) and np.any(obj_a < obj_b)
 
+    def _dominance_block(self, objectives, violations, rows):
+        """Compare one block with every parent/child, one objective at a time."""
+        left, right = violations[rows, None], violations[None, :]
+        wins = (right > 1e-12) & (left < right)
+        undecided = (left <= 1e-12) & (right <= 1e-12)
+        better = np.zeros_like(wins)
+        for column in objectives.T:
+            a, b = column[rows, None], column[None, :]
+            if self.constraint_strategy == "lexicographic_feasible_first":
+                less = a < b - 1e-12
+                wins |= undecided & less
+                undecided &= ~(less | (a > b + 1e-12))
+            else:
+                undecided &= a <= b
+                better |= a < b
+        return wins | (undecided & better)
+
     def _fast_non_dominated_sort(self, objectives: np.ndarray, constraint_violations: np.ndarray) -> list[list[int]]:
         n = len(objectives)
-        dominates = [[] for _ in range(n)]
+        dominates = []
         dominated_count = np.zeros(n, dtype=int)
-        fronts: list[list[int]] = [[]]
-
-        for p in range(n):
-            for q in range(n):
-                if p == q:
-                    continue
-                if self._dominates(objectives[p], constraint_violations[p], objectives[q], constraint_violations[q]):
-                    dominates[p].append(q)
-                elif self._dominates(objectives[q], constraint_violations[q], objectives[p], constraint_violations[p]):
-                    dominated_count[p] += 1
-            if dominated_count[p] == 0:
-                fronts[0].append(p)
+        # Bound temporary pairwise masks independently of the number of objectives.
+        block_size = max(1, 262144 // max(n, 1))
+        for start in range(0, n, block_size):
+            block = self._dominance_block(objectives, constraint_violations, slice(start, start + block_size))
+            dominated_count += block.sum(axis=0, dtype=int)
+            dominates.extend(np.flatnonzero(row) for row in block)
+        fronts = [np.flatnonzero(dominated_count == 0).tolist()]
 
         i = 0
         while i < len(fronts) and fronts[i]:
             next_front = []
             for p in fronts[i]:
-                for q in dominates[p]:
-                    dominated_count[q] -= 1
-                    if dominated_count[q] == 0:
-                        next_front.append(q)
+                targets = dominates[p]
+                dominated_count[targets] -= 1
+                # Keep the previous traversal order, including crowding-distance ties.
+                next_front.extend(targets[dominated_count[targets] == 0].tolist())
             if next_front:
                 fronts.append(next_front)
             i += 1
@@ -344,7 +357,7 @@ class NSGA2Optimizer(OptimizationAlgorithm):
         self.last_representative_improved = improved
 
     def _tournament_select(self) -> int:
-        i, j = np.random.choice(self.pop_size, 2, replace=False)
+        i, j = self._rng.choice(self.pop_size, 2, replace=False)
         if self.ranks[i] < self.ranks[j]:
             return i
         if self.ranks[j] < self.ranks[i]:
@@ -353,20 +366,20 @@ class NSGA2Optimizer(OptimizationAlgorithm):
             return i
         if self.crowding[j] > self.crowding[i]:
             return j
-        return int(np.random.choice([i, j]))
+        return int(self._rng.choice([i, j]))
 
     def _sbx_crossover(self, parent1: np.ndarray, parent2: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         child1 = parent1.copy()
         child2 = parent2.copy()
-        if np.random.random() > self.crossover_prob:
+        if self._rng.random() > self.crossover_prob:
             return child1, child2
 
         for dim, (low, high) in enumerate(self.bounds):
-            if np.random.random() > 0.5 or abs(parent1[dim] - parent2[dim]) < 1e-14:
+            if self._rng.random() > 0.5 or abs(parent1[dim] - parent2[dim]) < 1e-14:
                 continue
             x1 = min(parent1[dim], parent2[dim])
             x2 = max(parent1[dim], parent2[dim])
-            rand = np.random.random()
+            rand = self._rng.random()
 
             beta = 1.0 + (2.0 * (x1 - low) / max(x2 - x1, 1e-12))
             alpha = 2.0 - beta ** (-(self.eta_c + 1.0))
@@ -386,7 +399,7 @@ class NSGA2Optimizer(OptimizationAlgorithm):
 
             c1 = np.clip(c1, low, high)
             c2 = np.clip(c2, low, high)
-            if np.random.random() <= 0.5:
+            if self._rng.random() <= 0.5:
                 child1[dim], child2[dim] = c2, c1
             else:
                 child1[dim], child2[dim] = c1, c2
@@ -395,7 +408,7 @@ class NSGA2Optimizer(OptimizationAlgorithm):
     def _polynomial_mutation(self, individual: np.ndarray) -> np.ndarray:
         mutant = individual.copy()
         for dim, (low, high) in enumerate(self.bounds):
-            if np.random.random() > self.mutation_prob:
+            if self._rng.random() > self.mutation_prob:
                 continue
             if high <= low:
                 continue
@@ -403,7 +416,7 @@ class NSGA2Optimizer(OptimizationAlgorithm):
             x = mutant[dim]
             delta1 = (x - low) / (high - low)
             delta2 = (high - x) / (high - low)
-            rand = np.random.random()
+            rand = self._rng.random()
             mut_pow = 1.0 / (self.eta_m + 1.0)
 
             if rand < 0.5:

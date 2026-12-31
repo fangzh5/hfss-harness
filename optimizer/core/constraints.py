@@ -67,6 +67,42 @@ class Constraint:
         else:
             raise ValueError(f"unsupported syntax: {type(node).__name__}")
 
+    def direct_bounds(self, name: str, values: dict[str, float]) -> tuple[float, float]:
+        """Narrow a search only for independent comparisons such as lo <= x < y/2.
+
+        Ignore nonlinear occurrences of x and OR expressions. The full constraint
+        still decides whether a candidate is feasible.
+        """
+        symbol = self.aliases.get(name, name)
+        context = {self.aliases.get(k, k): float(v) for k, v in values.items()}
+        low, high = -math.inf, math.inf
+        nodes = self.tree.values if isinstance(self.tree, ast.BoolOp) and isinstance(self.tree.op, ast.And) else [self.tree]
+        for node in nodes:
+            if not isinstance(node, ast.Compare):
+                continue
+            for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators):
+                on_left = isinstance(left, ast.Name) and left.id == symbol
+                if not on_left and not (isinstance(right, ast.Name) and right.id == symbol):
+                    continue
+                other = right if on_left else left
+                if any(isinstance(n, ast.Name) and n.id == symbol for n in ast.walk(other)):
+                    continue
+                try:
+                    limit = float(self._evaluate(other, context))
+                except (ArithmeticError, ValueError, TypeError, KeyError):
+                    continue
+                if isinstance(op, ast.Eq):
+                    low, high = max(low, limit), min(high, limit)
+                elif isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+                    upper = on_left == isinstance(op, (ast.Lt, ast.LtE))
+                    if isinstance(op, (ast.Lt, ast.Gt)):
+                        limit = math.nextafter(limit, -math.inf if upper else math.inf)
+                    if upper:
+                        high = min(high, limit)
+                    else:
+                        low = max(low, limit)
+        return low, high
+
     def evaluate(self, values: dict[str, float]) -> bool:
         try:
             context = {self.aliases.get(name, name): float(value) for name, value in values.items()}

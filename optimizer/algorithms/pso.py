@@ -28,9 +28,12 @@ class PSOOptimizer(OptimizationAlgorithm):
         c1: float = 1.5,
         c2: float = 1.5,
         max_velocity: float = 0.5,
-        step_size: np.ndarray = None
+        step_size: np.ndarray = None,
+        rng=None,
     ):
-        super().__init__(bounds, n_particles)
+        super().__init__(bounds, n_particles, rng=rng)
+        if type(n_particles) is not int or n_particles < 1:
+            raise ValueError("PSO requires a positive integer number of particles")
         self.w = w
         self.c1 = c1
         self.c2 = c2
@@ -38,6 +41,7 @@ class PSOOptimizer(OptimizationAlgorithm):
         self.step_size = step_size
 
         self.n_dims = len(bounds)
+        self._lower, self._upper = np.asarray(bounds, dtype=float).T
         self.positions = self._init_positions()
         self.velocities = self._init_velocities()
         self.personal_best_positions = self.positions.copy()
@@ -49,7 +53,7 @@ class PSOOptimizer(OptimizationAlgorithm):
         """初始化粒子位置"""
         positions = np.zeros((self.n_particles, self.n_dims))
         for i, (low, high) in enumerate(self.bounds):
-            positions[:, i] = np.random.uniform(low, high, self.n_particles)
+            positions[:, i] = self._rng.uniform(low, high, self.n_particles)
         return positions
 
     def _init_velocities(self) -> np.ndarray:
@@ -57,12 +61,12 @@ class PSOOptimizer(OptimizationAlgorithm):
         max_vel = self.max_velocity
         if self.step_size is not None:
             max_vel = self.step_size * 2
-        return np.random.uniform(-max_vel, max_vel, (self.n_particles, self.n_dims))
+        return self._rng.uniform(-max_vel, max_vel, (self.n_particles, self.n_dims))
 
     def suggest(self) -> np.ndarray:
         """返回当前最优位置作为建议"""
         if self.global_best_position is None:
-            return self.positions[0]
+            return self.positions[0].copy()
         return self.global_best_position.copy()
 
     def suggest_population(self) -> np.ndarray:
@@ -77,7 +81,7 @@ class PSOOptimizer(OptimizationAlgorithm):
             cost = result.cost
             idx = getattr(result, 'particle_idx', 0)
 
-            if idx >= self.n_particles:
+            if not 0 <= idx < self.n_particles:
                 continue
 
             if cost < self.personal_best_costs[idx]:
@@ -87,13 +91,14 @@ class PSOOptimizer(OptimizationAlgorithm):
             if cost < self.global_best_cost:
                 self.global_best_cost = cost
                 self.global_best_position = self.positions[idx].copy()
+                self.update_best(self.global_best_position, cost)
 
         self._update_velocities()
         self._update_positions()
 
     def _update_velocities(self):
         """更新粒子速度"""
-        r1, r2 = np.random.random((2, self.n_dims))
+        r1, r2 = self._rng.random((2, self.n_particles, self.n_dims))
 
         cognitive = self.c1 * r1 * (self.personal_best_positions - self.positions)
         social = self.c2 * r2 * (self.global_best_position - self.positions) if self.global_best_position is not None else 0
@@ -104,21 +109,18 @@ class PSOOptimizer(OptimizationAlgorithm):
         if self.step_size is not None:
             max_vel = self.step_size * 2
 
-        for i in range(self.n_dims):
-            limit = float(max_vel) if np.ndim(max_vel) == 0 else max_vel[i]
-            self.velocities[:, i] = np.clip(self.velocities[:, i], -limit, limit)
+        np.clip(self.velocities, -max_vel, max_vel, out=self.velocities)
 
     def _update_positions(self):
         """更新粒子位置"""
         self.positions += self.velocities
 
-        for i, (low, high) in enumerate(self.bounds):
-            self.positions[:, i] = np.clip(self.positions[:, i], low, high)
+        np.clip(self.positions, self._lower, self._upper, out=self.positions)
 
     def get_best(self) -> np.ndarray:
         """获取最优位置"""
         if self.global_best_position is None:
-            return self.positions[0]
+            return self.positions[0].copy()
         return self.global_best_position.copy()
 
     @property

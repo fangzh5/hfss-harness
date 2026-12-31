@@ -60,8 +60,10 @@ class CMAESOptimizer(OptimizationAlgorithm):
             "verb_disp": 0,
             "verb_log": 0,
         }
-        if seed is not None:
-            options["seed"] = seed
+        # pycma otherwise reseeds NumPy's process-wide generator and treats
+        # integer zero as a request for a time-dependent seed.
+        options["randn"] = np.random.RandomState(seed).randn
+        options["seed"] = np.nan
 
         cma = _load_cma()
         self._strategy = cma.CMAEvolutionStrategy(

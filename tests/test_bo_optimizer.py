@@ -201,6 +201,133 @@ def test_bo_optimizer_marks_seed_used_when_history_already_contains_it():
     assert optimizer._seed_point_used is True
 
 
+def test_restart_ranking_skips_repeats_invalid_and_out_of_region_candidates():
+    from optimizer.algorithms.bo import BOOptimizer
+
+    opt = BOOptimizer([(0., 1.)], n_initial=1, neighbor_tolerance=[.01])
+    opt.preload_history(np.array([[.25]]), np.array([1.]))
+    opt.register_existing_candidate(np.array([.30]))
+    lo, hi = opt._candidate_bounds()
+    choices = [[.252], [.299], [.61], [np.nan], [.35], [.37], [.41]]
+    assert opt._best_unseen(choices, [12, 11, 10, 9, np.nan, 6, 6], lo, hi) == 5
+    assert opt._best_unseen(choices, [12, 11, 10, 9, -3, -2, -1], lo, hi) == 6
+    assert opt._best_unseen(choices[:4], [1, 2, 3, 4], lo, hi) is None
+    with pytest.raises(ValueError, match="score"):
+        opt._best_unseen(choices, [1], lo, hi)
+
+
+@pytest.mark.parametrize("duplicate_only", [False, True])
+def test_bo_uses_next_ranked_restart_or_scores_a_bounded_pool(monkeypatch, duplicate_only):
+    torch = pytest.importorskip("torch")
+    optim = pytest.importorskip("botorch.optim")
+    acquisition = pytest.importorskip("botorch.acquisition")
+    from optimizer.algorithms.bo import BOOptimizer
+    from types import SimpleNamespace
+
+    calls = []
+    pools = []
+
+    def optimize(**kwargs):
+        assert kwargs["return_best_only"] is False and kwargs["q"] == 1
+        calls.append(kwargs["bounds"])
+        candidates = [.2, .202, .199] if duplicate_only else [.2, .32, .31]
+        return torch.tensor(candidates, dtype=torch.double).reshape(-1, 1, 1), torch.tensor([1., .4, .8])
+
+    def evaluate(samples):
+        pools.append(samples)
+        return samples[:, 0, 0]
+
+    class Model:
+        def posterior(self, point):
+            return SimpleNamespace(mean=point, variance=point * 0 + 4)
+
+    monkeypatch.setattr(optim, "optimize_acqf", optimize)
+    monkeypatch.setattr(acquisition, "LogExpectedImprovement", lambda **kw: evaluate)
+    opt = BOOptimizer([(0., 1.)], n_initial=1, seed=42, neighbor_tolerance=[.01],
+                      raw_samples=32, num_restarts=3, strategy="tr")
+    monkeypatch.setattr(opt, "_build_model", Model)
+    opt.preload_history(np.array([[.2]]), np.array([1.]))
+    state = torch.get_rng_state().clone()
+    point = opt.suggest()
+    assert torch.equal(torch.get_rng_state(), state)
+    assert len(calls) == 1 and not opt._is_near_existing(point)
+    diagnostics = opt._pending_diagnostics
+    assert diagnostics["pred_mean"] == pytest.approx(point[0]) and diagnostics["pred_std"] == 2
+    if duplicate_only:
+        assert len(pools) == 1 and pools[0].shape == (32, 1, 1)
+        assert float(pools[0].min()) >= 0 and float(pools[0].max()) <= .45
+        assert point[0] == pytest.approx(float(pools[0].max()))
+        assert diagnostics["candidate_source"] == "bo_sobol"
+        assert diagnostics["acq_value"] == pytest.approx(point[0])
+    else:
+        assert not pools and point[0] == pytest.approx(.31)
+        assert diagnostics["acq_value"] == pytest.approx(.8)
+
+
+def test_duplicate_acquisitions_fit_once_per_suggestion_and_refit_after_update(monkeypatch):
+    from optimizer.algorithms.bo import BOOptimizer
+
+    opt = BOOptimizer([(0., 1.)], n_initial=1, max_duplicate_retries=3)
+    opt.preload_history(np.array([[0.5]]), np.array([1.0]))
+    fits = []
+    observations = []
+    draws = iter([0.5, 0.5, 0.6, 0.4])
+
+    def fit():
+        fits.append(len(opt.y_train))
+        return len(fits)
+
+    def acquire(model):
+        observations.append(model)
+        return np.array([next(draws)]), {"phase": "bo"}
+
+    monkeypatch.setattr(opt, "_build_model", fit)
+    monkeypatch.setattr(opt, "_acquire", acquire)
+    x = opt.suggest()
+    opt.update([SimpleNamespace(params=x, cost=0.5)])
+    np.testing.assert_array_equal(opt.suggest(), [0.4])
+    assert fits == [1, 2]
+    assert observations == [1, 1, 1, 2]
+    assert opt._proposal_model is None
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_failing_bo_respects_region_and_excludes_training_and_blocked_points(monkeypatch, exhausted):
+    from optimizer.algorithms.bo import BOOptimizer, DuplicateCandidateExhausted
+
+    opt = BOOptimizer([(0., 1.)], n_initial=1, max_duplicate_retries=3, strategy="tr")
+    opt.preload_history(np.array([[0.1]]), np.array([1.0]))
+    opt.register_existing_candidate(np.array([0.15]))
+    draws = iter([0.1, 0.15, 0.1 if exhausted else 0.22])
+
+    def broken():
+        raise RuntimeError("singular GP fit")
+
+    def sample(lows, highs):
+        np.testing.assert_allclose([lows[0], highs[0]], [0., 0.35])
+        return np.array([next(draws)])
+
+    monkeypatch.setattr(opt, "_build_model", broken)
+    monkeypatch.setattr(opt, "_random_sample_in_bounds", sample)
+    with pytest.warns(RuntimeWarning, match="acquisition failed"):
+        if exhausted:
+            with pytest.raises(DuplicateCandidateExhausted):
+                opt.suggest()
+            assert opt._pending_diagnostics is None
+        else:
+            np.testing.assert_allclose(opt.suggest(), [0.22])
+            assert opt._pending_diagnostics["candidate_source"] == "fallback_random"
+
+
+@pytest.mark.parametrize("kwargs", [{"acquisition": "typo"}, {"neighbor_tolerance": [np.nan]},
+                                      {"neighbor_tolerance": [-0.5]}])
+def test_bad_bo_settings_rejected_before_initial_samples(kwargs):
+    from optimizer.algorithms.bo import BOOptimizer
+
+    with pytest.raises(ValueError):
+        BOOptimizer([(0., 1.)], **kwargs)
+
+
 def test_bo_optimizer_global_strategy_uses_full_bounds():
     from optimizer.algorithms.bo import BOOptimizer
 

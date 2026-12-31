@@ -1,6 +1,8 @@
 """Parameter management helpers for the optimizer."""
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from decimal import Decimal
 import math
 from typing import List, Optional, Tuple
 
@@ -91,8 +93,9 @@ class ParameterManager:
 
     @staticmethod
     def _resolution_limits(parameter):
-        lower = math.ceil(parameter.min_val / parameter.resolution - 1e-10)
-        upper = math.floor(parameter.max_val / parameter.resolution + 1e-10)
+        step = Decimal(str(parameter.resolution))
+        lower = math.ceil(Decimal(str(parameter.min_val)) / step)
+        upper = math.floor(Decimal(str(parameter.max_val)) / step)
         if lower > upper:
             raise ValueError(f"{parameter.name}: no manufacturing grid point inside bounds")
         return lower, upper
@@ -119,11 +122,19 @@ class ParameterManager:
                 if p.count <= 1:
                     value = p.min_val
                 else:
-                    grid = np.linspace(p.min_val, p.max_val, int(p.count))
-                    value = float(grid[int(np.argmin(np.abs(grid - value)))])
+                    step = (p.max_val - p.min_val) / (p.count - 1)
+                    if step == 0:
+                        value = p.min_val
+                    else:
+                        left = max(0, min(p.count - 2, math.floor((value - p.min_val) / step)))
+                        a = p.min_val + left * step
+                        b = p.max_val if left == p.count - 2 else p.min_val + (left + 1) * step
+                        value = a if abs(value - a) <= abs(value - b) else b
             elif include_resolution and p.resolution:
                 lower, upper = self._resolution_limits(p)
-                value = np.clip(np.round(value / p.resolution), lower, upper) * p.resolution
+                step = Decimal(str(p.resolution))
+                index = min(upper, max(lower, round(Decimal(str(value)) / step)))
+                value = float(index * step)
             result[i] = value
         return result
 
@@ -181,32 +192,39 @@ class ParameterManager:
         """Find the closest legal value for one constrained parameter."""
         parameter = self.parameters[index]
         original = float(params[index])
-        candidate_values = self._repair_grid(parameter)
-        if candidate_values.size == 0:
-            return None
-        order = np.argsort(np.abs(candidate_values - original), kind="mergesort")
-        for candidate in candidate_values[order]:
-            trial = params.copy()
-            trial[index] = float(candidate)
+        indices, value = self._repair_grid(parameter)
+        # A range and binary search keep even a very fine grid constant-space.
+        constraint = self._constraints[parameter.constraint]
+        low, high = constraint.direct_bounds(parameter.name, dict(zip(self.get_param_names(), params)))
+        start = bisect_left(indices, low, key=value)
+        stop = bisect_right(indices, high, lo=start, key=value)
+        right = bisect_left(indices, original, lo=start, hi=stop, key=value)
+        left = right - 1
+        trial = params.copy()
+        while left >= start or right < stop:
+            if right >= stop or (left >= start and original - value(indices[left]) <= value(indices[right]) - original):
+                candidate = value(indices[left])
+                left -= 1
+            else:
+                candidate = value(indices[right])
+                right += 1
+            trial[index] = candidate
             if self._eval_constraint(parameter.constraint, trial):
-                return float(candidate)
+                return candidate
         return None
 
-    def _repair_grid(self, parameter: Parameter) -> np.ndarray:
-        """Build a deterministic value grid for constrained-parameter repair."""
-        resolution = parameter.get_step_size()
-        span = max(float(parameter.max_val) - float(parameter.min_val), 0.0)
-        if resolution > 0.0:
-            steps = max(int(np.floor(span / resolution + 1e-9)), 0)
-            grid = float(parameter.min_val) + np.arange(steps + 1, dtype=float) * resolution
-            if grid.size == 0:
-                grid = np.array([float(parameter.min_val)], dtype=float)
-            if grid[-1] < float(parameter.max_val) - 1e-9:
-                grid = np.append(grid, float(parameter.max_val))
-            else:
-                grid[-1] = min(grid[-1], float(parameter.max_val))
-            return np.clip(grid, float(parameter.min_val), float(parameter.max_val))
-        return np.array([float(parameter.min_val), float(parameter.max_val)], dtype=float)
+    def _repair_grid(self, parameter: Parameter):
+        """Use the exact same zero-anchored decimal lattice as fabrication."""
+        if parameter.resolution:
+            lower, upper = self._resolution_limits(parameter)
+            step = Decimal(str(parameter.resolution))
+            return range(lower, upper + 1), lambda i: float(i * step)
+        step = parameter.get_step_size()
+        low, high = float(parameter.min_val), float(parameter.max_val)
+        if step <= 0 or low == high:
+            return range(2), lambda i: (low, high)[i]
+        last = math.ceil((high - low) / step)
+        return range(last + 1), lambda i: high if i == last else low + i * step
 
     def _eval_constraint(self, constraint_expr: str, params: np.ndarray) -> bool:
         """Evaluate validated numerical constraints, rejecting invalid vectors."""

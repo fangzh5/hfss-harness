@@ -11,7 +11,9 @@ from typing import List
 class OptimizationAlgorithm(ABC):
     """优化算法基类"""
 
-    def __init__(self, bounds: List[tuple], n_particles: int = 20):
+    def __init__(self, bounds: List[tuple], n_particles: int = 20, *, rng=None):
+        # Keep legacy np.random.seed behavior for callers without an explicit seed.
+        self._rng = np.random if rng is None else rng
         self.bounds = bounds
         self.n_particles = n_particles
         self.best_params = None

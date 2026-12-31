@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import warnings
+from threading import Lock
 from typing import List
 
 import numpy as np
 
 from .base import OptimizationAlgorithm
+
+
+_TORCH_RNG_LOCK = Lock()
 
 
 class DuplicateCandidateExhausted(RuntimeError):
@@ -24,14 +29,18 @@ class BOOptimizer(OptimizationAlgorithm):
         num_restarts: int = 8,
         neighbor_tolerance: List[float] | None = None,
         max_duplicate_retries: int = 50,
+        seed: int | None = None,
     ):
-        super().__init__(bounds, n_initial)
+        super().__init__(bounds, n_initial, rng=np.random.RandomState(seed) if seed is not None else None)
+        self._seed = seed
         self.n_dims = len(bounds)
         self.n_initial = max(int(n_initial), 1)
         self.strategy = str(strategy or "tr").strip().lower()
         if self.strategy not in {"global", "tr"}:
             raise ValueError(f"Unsupported BO strategy: {strategy}")
         self.acquisition = str(acquisition or "log_ei").strip().lower()
+        if self.acquisition != "log_ei":
+            raise ValueError(f"Unsupported BO acquisition: {self.acquisition}")
         self.raw_samples = max(int(raw_samples), 16)
         self.num_restarts = max(int(num_restarts), 1)
         self.max_duplicate_retries = max(int(max_duplicate_retries), 1)
@@ -40,6 +49,7 @@ class BOOptimizer(OptimizationAlgorithm):
         self._initial_samples_drawn = 0
         self._sobol_engine = None
         self._pending_diagnostics = None
+        self._proposal_model = None
         self._bo_observations = 0
         self._bo_abs_error_sum = 0.0
         self._bo_coverage_hits = 0
@@ -59,10 +69,12 @@ class BOOptimizer(OptimizationAlgorithm):
         tolerance = np.asarray(neighbor_tolerance if neighbor_tolerance is not None else np.zeros(self.n_dims), dtype=float)
         if tolerance.shape != (self.n_dims,):
             raise ValueError("neighbor_tolerance must match the dimensionality of bounds.")
-        self._neighbor_tolerance = np.maximum(tolerance, 0.0)
+        if not np.isfinite(tolerance).all() or (tolerance < 0).any():
+            raise ValueError("neighbor_tolerance must be finite and nonnegative.")
+        self._neighbor_thresholds = 0.5 * tolerance
 
     def _random_sample_in_bounds(self, lows: np.ndarray, highs: np.ndarray) -> np.ndarray:
-        return np.random.uniform(lows, highs).astype(float)
+        return self._rng.uniform(lows, highs).astype(float)
 
     def _random_sample(self) -> np.ndarray:
         lows = self._bounds_array[:, 0]
@@ -81,7 +93,7 @@ class BOOptimizer(OptimizationAlgorithm):
             self._sobol_engine = torch.quasirandom.SobolEngine(
                 dimension=self.n_dims,
                 scramble=True,
-                seed=0,
+                seed=0 if self._seed is None else self._seed,
             )
 
         sample = self._sobol_engine.draw(1).detach().cpu().numpy().reshape(-1)
@@ -96,7 +108,7 @@ class BOOptimizer(OptimizationAlgorithm):
 
     def _is_near_existing(self, params: np.ndarray) -> bool:
         candidate = self._clip(params).reshape(1, -1)
-        thresholds = np.where(self._neighbor_tolerance > 0.0, 0.5 * self._neighbor_tolerance, 0.0)
+        thresholds = self._neighbor_thresholds
         if self.X_train.size > 0:
             train_deltas = np.abs(self.X_train - candidate)
             if np.any(np.all(train_deltas <= thresholds, axis=1)):
@@ -117,14 +129,7 @@ class BOOptimizer(OptimizationAlgorithm):
         self._blocked_candidates = np.vstack([self._blocked_candidates, candidate])
 
     def _sample_unique_candidate(self, sampler) -> tuple[np.ndarray, dict]:
-        last_candidate = None
-        last_diagnostics = {
-            "phase": "",
-            "candidate_source": "",
-            "pred_mean": None,
-            "pred_std": None,
-            "acq_value": None,
-        }
+        last_diagnostics = {}
         for _ in range(self.max_duplicate_retries):
             sampled = sampler()
             if isinstance(sampled, tuple) and len(sampled) == 2:
@@ -138,19 +143,22 @@ class BOOptimizer(OptimizationAlgorithm):
                     "pred_std": None,
                     "acq_value": None,
                 }
-            candidate = self._clip(candidate)
-            last_candidate = candidate
             last_diagnostics = diagnostics
+            if not np.isfinite(candidate).all():
+                continue
+            candidate = self._clip(candidate)
             if not self._is_near_existing(candidate):
                 return candidate, diagnostics
+        return self._unique_random_fallback(last_diagnostics.get("phase") or "fallback")
 
+    def _unique_random_fallback(self, phase: str) -> tuple[np.ndarray, dict]:
         fallback_lows, fallback_highs = self._candidate_bounds()
         for _ in range(self.max_duplicate_retries):
             candidate = self._clip(self._random_sample_in_bounds(fallback_lows, fallback_highs))
-            if self._is_near_existing(candidate):
+            if not np.isfinite(candidate).all() or self._is_near_existing(candidate):
                 continue
             fallback_diagnostics = {
-                "phase": str(last_diagnostics.get("phase", "") or "fallback"),
+                "phase": phase,
                 "candidate_source": "fallback_random",
                 "pred_mean": None,
                 "pred_std": None,
@@ -200,6 +208,38 @@ class BOOptimizer(OptimizationAlgorithm):
         return model
 
     def _optimize_log_ei(self):
+        if self._seed is None:
+            return self._fit_and_optimize()
+        import torch
+
+        # BoTorch's CPU acquisition restarts draw from the default generator.
+        # Isolate each draw from other seeded runs and restore the caller's RNG.
+        with _TORCH_RNG_LOCK, torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(int(self._rng.randint(2**31)))
+            return self._fit_and_optimize()
+
+    def _fit_and_optimize(self):
+        # Retry acquisition restarts against the same observations. Never carry
+        # this fitted model across suggestions or objective-stage boundaries.
+        if self._proposal_model is None:
+            self._proposal_model = self._build_model()
+        return self._acquire(self._proposal_model)
+
+    def _best_unseen(self, points, scores, lows, highs):
+        """Pick a feasible restart, preserving the original order for ties."""
+        points = np.asarray(points, dtype=float).reshape(-1, self.n_dims)
+        scores = np.asarray(scores, dtype=float).reshape(-1)
+        if len(points) != len(scores):
+            raise ValueError("Each BO restart requires one acquisition score.")
+        for index in np.argsort(-scores, kind="stable"):
+            point = points[index]
+            if (np.isfinite(scores[index]) and np.all(np.isfinite(point))
+                    and np.all(point >= lows) and np.all(point <= highs)
+                    and not self._is_near_existing(point)):
+                return index
+        return None
+
+    def _acquire(self, model):
         try:
             import torch
             from botorch.acquisition import LogExpectedImprovement
@@ -209,25 +249,47 @@ class BOOptimizer(OptimizationAlgorithm):
                 "BoTorch dependencies are missing. Install the project with the 'bo' extra."
             ) from exc
 
-        model = self._build_model()
         candidate_lows, candidate_highs = self._candidate_bounds()
         bounds = torch.tensor(np.vstack([candidate_lows, candidate_highs]), dtype=torch.double)
         best_f = torch.tensor(float(np.min(self.y_train)), dtype=torch.double)
         acqf = LogExpectedImprovement(model=model, best_f=best_f, maximize=False)
-        candidate, _ = optimize_acqf(
+        candidates, scores = optimize_acqf(
             acq_function=acqf,
             bounds=bounds,
             q=1,
             num_restarts=self.num_restarts,
             raw_samples=self.raw_samples,
+            return_best_only=False,
         )
-        posterior = model.posterior(candidate)
-        pred_mean = float(posterior.mean.detach().cpu().reshape(-1)[0])
-        pred_std = float(torch.sqrt(posterior.variance.clamp_min(0.0)).detach().cpu().reshape(-1)[0])
-        acq_value = float(acqf(candidate).detach().cpu().reshape(-1)[0])
+        # The acquisition optimum can be an existing point after manufacturing
+        # quantization. Rank the other restarts before running the optimizer again.
+        candidates = candidates.reshape(-1, 1, self.n_dims)
+        index = self._best_unseen(candidates.detach().cpu().numpy(), scores.detach().cpu().numpy(),
+                                  candidate_lows, candidate_highs)
+        source = "bo"
+        with torch.no_grad():
+            if index is None:
+                # Score a fresh, bounded pool in one call when all local optima
+                # coincide with observations. Use the same GP and log-EI objective.
+                engine = torch.quasirandom.SobolEngine(
+                    dimension=self.n_dims, scramble=True, seed=int(self._rng.randint(2**31)))
+                sample = engine.draw(self.raw_samples, dtype=bounds.dtype)
+                candidates = (bounds[0] + sample * (bounds[1] - bounds[0])).unsqueeze(1)
+                scores = acqf(candidates)
+                index = self._best_unseen(candidates.cpu().numpy(), scores.cpu().numpy(),
+                                          candidate_lows, candidate_highs)
+                source = "bo_sobol"
+                if index is None:
+                    # Signal a rejected proposal to the bounded outer retry loop.
+                    return np.full(self.n_dims, np.nan), {"phase": "bo", "candidate_source": source}
+            candidate = candidates[index]
+            posterior = model.posterior(candidate)
+            pred_mean = float(posterior.mean.reshape(-1)[0])
+            pred_std = float(torch.sqrt(posterior.variance.clamp_min(0.0)).reshape(-1)[0])
+            acq_value = float(scores.reshape(-1)[index])
         return candidate.detach().cpu().numpy().reshape(-1), {
             "phase": "bo",
-            "candidate_source": "bo",
+            "candidate_source": source,
             "pred_mean": pred_mean,
             "pred_std": pred_std,
             "acq_value": acq_value,
@@ -321,6 +383,7 @@ class BOOptimizer(OptimizationAlgorithm):
         return payload
 
     def suggest(self) -> np.ndarray:
+        self._pending_diagnostics = None
         if self.seed_point is not None and not self._seed_point_used:
             self._seed_point_used = True
             self._pending_diagnostics = {
@@ -349,27 +412,23 @@ class BOOptimizer(OptimizationAlgorithm):
             self._pending_diagnostics = diagnostics
             return candidate
 
-        if self.acquisition != "log_ei":
-            raise ValueError(f"Unsupported BO acquisition: {self.acquisition}")
-
         try:
             candidate, diagnostics = self._sample_unique_candidate(
                 self._optimize_log_ei,
             )
             self._pending_diagnostics = diagnostics
             return self._clip(candidate)
-        except DuplicateCandidateExhausted:
-            self._pending_diagnostics = None
+        except (DuplicateCandidateExhausted, ImportError):
             raise
-        except Exception:
-            self._pending_diagnostics = {
-                "phase": "fallback",
-                "candidate_source": "fallback_random",
-                "pred_mean": None,
-                "pred_std": None,
-                "acq_value": None,
-            }
-            return self._random_sample()
+        except (ArithmeticError, RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
+            if isinstance(exc.__cause__, ImportError):
+                raise
+            warnings.warn(f"BO acquisition failed ({type(exc).__name__}). Trying a unique random point "
+                          "within the current search region.", RuntimeWarning, stacklevel=2)
+            candidate, self._pending_diagnostics = self._unique_random_fallback("fallback")
+            return candidate
+        finally:
+            self._proposal_model = None
 
     def update(self, fitness_results: List):
         for result in fitness_results:
