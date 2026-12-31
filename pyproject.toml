@@ -62,10 +62,13 @@ hfss-harness = "optimizer.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["optimizer"]
 ignore-vcs = true
-exclude = ["**/*.log", "optimizer/runs/**", "**/__pycache__/**", "**/*.pyc", "optimizer/legacy/**", "optimizer/configs/**", "optimizer/README.md",
-           "optimizer/dashboard/README.md", "optimizer/dashboard/demo_state.json",
-           "optimizer/dashboard/layout_options*", "optimizer/dashboard/style_options*",
-           "optimizer/dashboard/verification*.png"]
+# Hatch treats packages as an explicit directory and bypasses include patterns.
+# Allow only Python and the three runtime dashboard assets in that directory.
+exclude = [
+  "/optimizer/**", "!/optimizer/**/*.py",
+  "!/optimizer/dashboard/index.html", "!/optimizer/dashboard/dashboard.js", "!/optimizer/dashboard/styles.css",
+  "/optimizer/legacy/**", "/optimizer/configs/**", "/optimizer/runs/**", "/optimizer/_resources/**", "**/__pycache__/**",
+]
 
 [tool.hatch.build.targets.wheel.force-include]
 "AGENT.md" = "optimizer/_resources/AGENT.md"
@@ -81,29 +84,64 @@ exclude = ["**/*.log", "optimizer/runs/**", "**/__pycache__/**", "**/*.pyc", "op
 "configs/example_patch_bo.json" = "optimizer/_resources/configs/example_patch_bo.json"
 "configs/example_patch_val.json" = "optimizer/_resources/configs/example_patch_val.json"
 "docs/agent-reference.md" = "optimizer/_resources/docs/agent-reference.md"
+"docs/algorithms.md" = "optimizer/_resources/docs/algorithms.md"
 "docs/via-planning.md" = "optimizer/_resources/docs/via-planning.md"
 "docs/via-creation.md" = "optimizer/_resources/docs/via-creation.md"
 "docs/pcb-stackup.md" = "optimizer/_resources/docs/pcb-stackup.md"
 "docs/migration-0.2.0.md" = "optimizer/_resources/docs/migration-0.2.0.md"
-".agents/skills/hh-sim" = "optimizer/_resources/.agents/skills/hh-sim"
-".agents/skills/hh-via" = "optimizer/_resources/.agents/skills/hh-via"
-".agents/skills/hh-export-pcb" = "optimizer/_resources/.agents/skills/hh-export-pcb"
-".agents/skills/hh-rebuild-pcb" = "optimizer/_resources/.agents/skills/hh-rebuild-pcb"
-".agents/skills/hh-iter" = "optimizer/_resources/.agents/skills/hh-iter"
+# Forced directories bypass all filters. Bundle only the reviewed files.
+".agents/skills/hh-sim/SKILL.md" = "optimizer/_resources/.agents/skills/hh-sim/SKILL.md"
+".agents/skills/hh-sim/agents/openai.yaml" = "optimizer/_resources/.agents/skills/hh-sim/agents/openai.yaml"
+".agents/skills/hh-sim/references/hfss-harness-workflow.md" = "optimizer/_resources/.agents/skills/hh-sim/references/hfss-harness-workflow.md"
+".agents/skills/hh-via/SKILL.md" = "optimizer/_resources/.agents/skills/hh-via/SKILL.md"
+".agents/skills/hh-via/agents/openai.yaml" = "optimizer/_resources/.agents/skills/hh-via/agents/openai.yaml"
+".agents/skills/hh-export-pcb/SKILL.md" = "optimizer/_resources/.agents/skills/hh-export-pcb/SKILL.md"
+".agents/skills/hh-export-pcb/agents/openai.yaml" = "optimizer/_resources/.agents/skills/hh-export-pcb/agents/openai.yaml"
+".agents/skills/hh-export-pcb/references/environment.md" = "optimizer/_resources/.agents/skills/hh-export-pcb/references/environment.md"
+".agents/skills/hh-export-pcb/references/fabrication-package.md" = "optimizer/_resources/.agents/skills/hh-export-pcb/references/fabrication-package.md"
+".agents/skills/hh-export-pcb/references/kicad-review-source.md" = "optimizer/_resources/.agents/skills/hh-export-pcb/references/kicad-review-source.md"
+".agents/skills/hh-export-pcb/references/model-specific-rules.md" = "optimizer/_resources/.agents/skills/hh-export-pcb/references/model-specific-rules.md"
+".agents/skills/hh-export-pcb/references/troubleshooting.md" = "optimizer/_resources/.agents/skills/hh-export-pcb/references/troubleshooting.md"
+".agents/skills/hh-rebuild-pcb/SKILL.md" = "optimizer/_resources/.agents/skills/hh-rebuild-pcb/SKILL.md"
+".agents/skills/hh-rebuild-pcb/agents/openai.yaml" = "optimizer/_resources/.agents/skills/hh-rebuild-pcb/agents/openai.yaml"
+".agents/skills/hh-rebuild-pcb/references/environment.md" = "optimizer/_resources/.agents/skills/hh-rebuild-pcb/references/environment.md"
+".agents/skills/hh-rebuild-pcb/references/intake-checklist.md" = "optimizer/_resources/.agents/skills/hh-rebuild-pcb/references/intake-checklist.md"
+".agents/skills/hh-iter/SKILL.md" = "optimizer/_resources/.agents/skills/hh-iter/SKILL.md"
+".agents/skills/hh-iter/agents/openai.yaml" = "optimizer/_resources/.agents/skills/hh-iter/agents/openai.yaml"
+".agents/skills/hh-iter/references/range_policy.md" = "optimizer/_resources/.agents/skills/hh-iter/references/range_policy.md"
 
 [tool.hatch.build.targets.sdist]
 ignore-vcs = true
 include = ["/optimizer/**/*.py", "/pyproject.toml", "/uv.lock", "/README.md", "/CHANGELOG.md", "/LICENSE", "/AGENT.md",
-           "configs/template_*.json", "configs/example_patch_opt.json", "configs/example_patch_sweep.json",
+           "configs/template_opt.json", "configs/template_sweep.json", "configs/template_val.json",
+           "configs/template_bo.json", "configs/template_cmaes.json", "configs/example_patch_opt.json", "configs/example_patch_sweep.json",
            "configs/example_patch_val.json", "configs/example_patch_bo.json", "hfss/patch.aedt",
-           "docs/agent-reference.md", "docs/via-planning.md", "docs/via-creation.md",
+           "docs/agent-reference.md", "docs/algorithms.md", "docs/via-planning.md", "docs/via-creation.md",
            "docs/pcb-stackup.md", "docs/migration-0.2.0.md",
            "/optimizer/dashboard/index.html", "/optimizer/dashboard/dashboard.js", "/optimizer/dashboard/styles.css",
            "/docs/assets/example_patch_opt_dashboard_target_reached.png",
            "scripts/create_vias_safely.py",
-           ".agents/skills/hh-sim/**", ".agents/skills/hh-via/**", ".agents/skills/hh-export-pcb/**",
-           ".agents/skills/hh-rebuild-pcb/**", ".agents/skills/hh-iter/**"]
-exclude = ["optimizer/legacy/**", "optimizer/configs/**", "**/__pycache__/**", "**/*.pyc",
+           ".agents/skills/hh-sim/SKILL.md",
+           ".agents/skills/hh-sim/agents/openai.yaml",
+           ".agents/skills/hh-sim/references/hfss-harness-workflow.md",
+           ".agents/skills/hh-via/SKILL.md",
+           ".agents/skills/hh-via/agents/openai.yaml",
+           ".agents/skills/hh-export-pcb/SKILL.md",
+           ".agents/skills/hh-export-pcb/agents/openai.yaml",
+           ".agents/skills/hh-export-pcb/references/environment.md",
+           ".agents/skills/hh-export-pcb/references/fabrication-package.md",
+           ".agents/skills/hh-export-pcb/references/kicad-review-source.md",
+           ".agents/skills/hh-export-pcb/references/model-specific-rules.md",
+           ".agents/skills/hh-export-pcb/references/troubleshooting.md",
+           ".agents/skills/hh-rebuild-pcb/SKILL.md",
+           ".agents/skills/hh-rebuild-pcb/agents/openai.yaml",
+           ".agents/skills/hh-rebuild-pcb/references/environment.md",
+           ".agents/skills/hh-rebuild-pcb/references/intake-checklist.md",
+           ".agents/skills/hh-iter/SKILL.md",
+           ".agents/skills/hh-iter/agents/openai.yaml",
+           ".agents/skills/hh-iter/references/range_policy.md",
+]
+exclude = ["optimizer/legacy/**", "optimizer/configs/**", "optimizer/runs/**", "optimizer/_resources/**", "**/__pycache__/**", "**/*.pyc",
            "/reports/**", "/runs/**", "/temp/**", "/.worktrees/**", "/.git/**", "/.codex/**",
            "/.packages/**", "/.agents/skills/hh-git/**", "/docs/superpowers/**"]
 

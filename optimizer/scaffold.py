@@ -9,7 +9,7 @@ PUBLIC_SKILLS = ("hh-sim", "hh-via", "hh-export-pcb", "hh-rebuild-pcb", "hh-iter
 CONFIGS = ("template_opt.json", "template_sweep.json", "template_val.json", "template_bo.json",
            "template_cmaes.json", "example_patch_opt.json",
            "example_patch_sweep.json", "example_patch_bo.json", "example_patch_val.json")
-DOCS = ("agent-reference.md", "via-planning.md", "via-creation.md", "pcb-stackup.md", "migration-0.2.0.md")
+DOCS = ("agent-reference.md", "algorithms.md", "via-planning.md", "via-creation.md", "pcb-stackup.md", "migration-0.2.0.md")
 
 
 def scaffold(destination, *, _resource_root=None):

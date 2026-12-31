@@ -45,6 +45,8 @@ description: Use when creating, updating, or testing HFSS/AEDT via arrays along 
 - 一次性案例脚本存入runs/autovia/scripts，调试脚本存入runs/autovia/debug；通用逻辑留在optimizer/modeling和长期scripts。
 - CSV独占创建，记录路径长度、标称/实际沿段间距、真实XYZ、路径Z和孔心距；保留来源快照、计划摘要、journal、属性/几何观测和保存模型hash。
 
+拒绝路径也要验收。若进程号不匹配、工作路径不符或工作工程未由本次打开，确认没有调用关闭工程或关闭桌面的操作。`--close-project` 仅针对已核实的工作工程。报告中分别列出 `working_project_closed_without_additional_save`、借用会话状态和未确认的清理结果。只需要规划或不允许保存时用 `build_via_plan`，创建命令会保存工作副本。
+
 ## 完成判断
 
 保存工作模型后重开，在任何赋值前核验对象、参数、尺寸和保护物体；核对源文件hash未变，再保留runs模型。用户只要求规划或不保存时准确描述范围，不自动升级为保存/求解。

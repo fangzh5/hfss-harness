@@ -70,6 +70,17 @@ python -m optimizer.fabrication.native_export --help
 
 Legacy KiCad/source-repair helpers are checkout-specific and are not bundled as public workflow resources. Do not promise them in an installed-package workspace or use a helper with fixed project names as a generic exporter. Optional source-checkout tests are developer checks, not required commands in a scaffolded user workspace.
 
+### Inventory and export
+
+Use the actual source, design and installed AEDT version. Run the first command if roles are unknown. Inspect the returned inventory and resolve every object role before supplying the mapping to the second command.
+
+```powershell
+python -m optimizer.fabrication.native_export board.aedt --design Board --aedt-version 2023.2 --temp-root temp --runs-root runs
+python -m optimizer.fabrication.native_export board.aedt --design Board --aedt-version 2023.2 --temp-root temp --runs-root runs --mapping mapping.json
+```
+
+Check the exit code and the final JSON record on stdout. Exit 2 with `needs_input` means mapping or other inputs remain unresolved. For exit 0, read the reported `manifest.json` and require `verified_cam_export`. Recompute `file_hashes` for the delivered files and inspect `comparison` and the actual `preview`. Report `rebuild_missing` separately. A valid CAM package can lack material data for reconstruction.
+
 ## Required Checks
 
 - Layer count and layer names come from the current design/stackup.

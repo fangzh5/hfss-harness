@@ -74,6 +74,7 @@ configs/**
 docs/**
 !docs/
 !docs/agent-reference.md
+!docs/algorithms.md
 !docs/migration-0.2.0.md
 !docs/via-planning.md
 !docs/via-creation.md

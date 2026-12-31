@@ -1,33 +1,25 @@
 # hfss-harness
 
-`hfss-harness` 是一套基于 PyAEDT 实现、面向 Ansys HFSS/AEDT 的 Python workflow harness，支持参数优化、扫参、固定参数验证、过孔建模，以及 PCB 导出与重建。
+用 Python 和 PyAEDT 驱动 Ansys HFSS，在工程副本上验证参数、扫描设计空间或搜索满足目标的尺寸。也可沿路径布置过孔、导出 Gerber，或从加工包重建几何与材料。
 
-仓库内包含一个示例工程文件：`hfss/patch.aedt`，版本为 AEDT 2023 R2（2023.2）。实际运行需要本机准备可用的 AEDT/HFSS 环境和授权；仓库不包含 Ansys 软件、许可证、求解缓存或加工输出。
-
-**第一次使用**：先完成[安装与依赖](#安装与依赖)，再在工作目录运行一次 patch 单点验证。
+**第一次使用**建议先[安装依赖](#安装与依赖)，再用随附的 [patch 模型](hfss/patch.aedt) 跑一次单点验证。模型使用 AEDT 2023 R2（2023.2）。求解需要本机的 AEDT/HFSS 和授权。
 
 ```powershell
 uv run python -m optimizer.cli configs/example_patch_val.json
 ```
 
-通过 wheel 安装时，把命令开头的 `uv run python` 换成 `python`。运行结束后，打开 `runs/example_patch_val/<时间戳>/val_report.md` 查看验证报告，或用 `val_results.csv` 查看各项指标。要比较不同尺寸的结果，可接着运行[三点扫参示例](configs/example_patch_sweep.json)。
+通过 wheel 安装时，在生成的工作目录中将 `uv run python` 换成 `python`。打开 `runs/example_patch_val/<时间戳>/val_report.md`，检查 59–61 GHz 内最差的 S11。有效案例即使没有达到 −10 dB，也可以用来评估下一步该改哪些尺寸。
 
-## 版本说明
+| 接下来想做什么 | 从这里开始 | 优先查看 |
+| --- | --- | --- |
+| 比较三个 `patch_x` 尺寸 | [三点扫参](configs/example_patch_sweep.json) | `sweep_report.md` 和 `sweep_summary.png` |
+| 用少量求解探索两个尺寸 | [短预算 BO](configs/example_patch_bo.json)，需 `bo` 依赖 | `opt_report.md` 和历史曲线 |
+| 在较宽范围内搜索 | [DE / JADE 模板](configs/template_opt.json) | `optimization_summary.json` 和独立复验记录 |
+| 选择算法、设置预算或做多目标优化 | [五类算法与可运行配置](docs/algorithms.md) | 求解次数、目标达成情况和 Pareto 前沿 |
+| 复盘任务或导出可离线打开的看板 | [输出与 Dashboard](#输出与-dashboard) | 最终选点、S11 余量和停止原因 |
+| 创建过孔或处理 PCB 加工包 | [过孔规划](docs/via-planning.md) 和 [PCB 工作流](docs/pcb-stackup.md) | 层叠、孔层对和几何核验 |
 
-- 当前版本：`0.2.0`。
-- 0.2.0 统一了优化、扫参和验证的案例执行流程，并新增沿指定线条自动布置过孔、从 AEDT 工程导出 Gerber，以及根据 Gerber、Drill 和叠层信息重建 AEDT 模型等 skills。
-- 从旧版升级时，建议保留旧配置和运行目录；字段变化及支持范围见[0.2.0 迁移说明](docs/migration-0.2.0.md)，版本变化见[更新日志](CHANGELOG.md)。
-
-## 核心功能
-
-- 优化（`opt`）：支持 DE/JADE、CMA-ES、NSGA-II、Bayesian Optimization 和 PSO。
-- 扫参（`sweep`）：支持逐变量扫参（OAT）、笛卡尔积组合（grid）和显式点集（explicit）。
-- 单点验证（`val`）：验证一组或多组固定参数，可重新求解，也可只读已有结果。
-- Dashboard：查看运行状态、参数、S 参数和结果快照。
-- 只读预检：获取设计、变量、setup/sweep、对象和可用报告量。
-- 参数与结果核验：检查参数写入/恢复、variation、频率单位、频带覆盖和必需指标。
-- best 保存：按搜索仿真次数保存当前最优模型，结束时独立复验并导出。
-- PCB 工作流：沿路径创建过孔，导出 Gerber/GKO/Drill 和叠层信息，按加工包重建几何与材料。
+当前版本为 `0.2.0`。升级前请保留旧配置和运行目录，参阅 [迁移说明](docs/migration-0.2.0.md) 和 [更新日志](CHANGELOG.md)。
 
 ## 安装与依赖
 
@@ -78,7 +70,7 @@ cd my_hfss_project
 
 `scaffold` 会复制模板、标准模型、文档和五项公开 skills，遇到同名文件拒绝覆盖。安装包工作目录使用 `python -m optimizer.cli <config>`；下面源码示例中的 `uv run python` 相应改为 `python` 即可。
 
-## Quick Start
+## 运行示例
 
 ### 方式 A：用 Codex 发起任务
 
@@ -108,32 +100,25 @@ uv run python -m optimizer.inspect_aedt hfss/patch.aedt --design base --setup Se
 
 对自己的工程，可以先省略未知的 design/setup/sweep，查看清单后再明确选择；缺选择返回 `needs_input`，不是已完成仿真。
 
-先跑单点验证，再按需扫参或优化：
+建议先跑一次验证，确认变量写入、扫频范围和结果读取均正常，再选择扫参或优化。以下命令各自启动独立的 HFSS 任务。
 
 ```powershell
-# 名义参数单点验证
-uv run python -m optimizer.cli configs/template_val.json
+# 固定一组尺寸，核对带内 S11
+uv run python -m optimizer.cli configs/example_patch_val.json
 
-# patch_x 的三个点：1.00、1.01、1.02 mm
-uv run python -m optimizer.cli configs/template_sweep.json
+# 固定 patch_y 为 1.50 mm，比较 patch_x 为 1.08、1.11、1.14 mm 的结果
+uv run python -m optimizer.cli configs/example_patch_sweep.json
 
-# 从已知达标点开始的 CMA-ES 链路示例
+# 验证 CMA-ES、达标停止及模型导出，需要 cmaes 依赖
 uv run python -m optimizer.cli configs/example_patch_opt.json
+
+# 用 2 个初始观测启动 BO，最多进行 4 次搜索求解，需要 bo 依赖
+uv run python -m optimizer.cli configs/example_patch_bo.json
 ```
 
-同一份 `hfss/patch.aedt` 还配有三个可直接运行的示例。把上面命令中的配置文件替换为下表中的路径即可。
+CMA-ES 示例从 `patch_x=1.12 mm`、`patch_y=1.51 mm` 开始。在本版测试环境中，该点已达到目标。由于启用了 `stop_on_target`，首个点就可能结束搜索。希望观察多轮更新时，请参考[算法与预算](docs/algorithms.md)。
 
-| 配置 | 用途 |
-|---|---|
-| `configs/example_patch_val.json` | 按给定的几何参数求解一个案例，检查 59–61 GHz 的 S11。 |
-| `configs/example_patch_sweep.json` | 固定 `patch_y=1.50 mm`，依次计算 `patch_x=1.08、1.11、1.14 mm`。 |
-| `configs/example_patch_bo.json` | 在指定尺寸范围内运行贝叶斯优化，最多求解 4 个搜索点。需要安装 `bo` 可选依赖。 |
-
-单点验证会检查 59–61 GHz 的 S11；结果有效但未达到 −10 dB，也属于正常的验证结果。优化示例初始点为 `patch_x=1.12 mm`、`patch_y=1.51 mm`，已在本版测试环境达到采样频带目标，并启用 `stop_on_target`，因此可能很快结束。它用于验证运行、评价和 best 保存链路，不代表一次新的搜索过程或所有环境都能复现相同数值。
-
-Dashboard 界面示意，具体数值以当前任务输出为准：
-
-![优化任务 Dashboard 示例](docs/assets/example_patch_opt_dashboard_target_reached.png)
+**只想先看看界面？** 在源码目录执行 `uv run python -m optimizer.dashboard.serve_dashboard`，打开终端打印的地址，选择“示例预览”。示例数据仅供体验图表操作，不会启动 HFSS。也可查看 [0.2.0 示例任务截图](docs/assets/example_patch_opt_dashboard_target_reached.png)。
 
 ### 用自己的模型
 
@@ -152,7 +137,7 @@ Copy-Item configs/template_val.json configs/my_val.json
 uv run python -m optimizer.cli configs/my_val.json
 ```
 
-复制后先改工程路径、design/setup/sweep、实际变量名、取值、频带和目标，再运行。路径按模板所在配置目录解析；完整字段见[任务参考](docs/agent-reference.md)。扫参不需要搜索算法，验证不需要参数范围。
+复制后先改工程路径、design/setup/sweep、实际变量名、取值、频带和目标，再运行。相对的 `simulator.hfss.project_path` 从配置文件所在目录解析，`optimization.work_dir` 和 `output.output_dir` 从源工程所在目录解析。多个位置有同名配置时，请写明路径。完整字段见[任务参考](docs/agent-reference.md)。
 
 ## 任务类型
 
@@ -191,7 +176,8 @@ OAT/grid 使用 `study.variables` 的 `name/start/stop/step`；explicit 使用 `
 - `optimization.save_interval` 默认 10，按新搜索仿真计数保存当时的 best；0 关闭周期保存，缓存命中不计数。每次保存包含独立复验，复验求解单独记录。
 - `save_best_on_exit=true` 控制结束时保存最终 best；最终导出后不再恢复或保存 temp 模型。best 是独立模型快照，不包含整份求解缓存。
 - 确认拥有的会话关闭后默认清理工作副本。需要稍后读取已有结果时，才设置 `optimization.keep_working_copy=true`，读取或归档后再清理。
-- 0.2.0 不提供断点续跑；重新启动使用新任务目录。案例内参数回滚继续生效。
+- 重新启动优化使用新任务目录。复用 `input_config.json` 前，检查工程路径，移除固定的 `optimization.run_stamp` 并更新已过期的 `end_at`。`config.json` 记录本次运行展开后的路径。
+- 要复现实验，可把 `algorithm.advanced.seed` 设为整数，例如 `2026`。固定种子可在相同依赖和评价输入下复现搜索序列。求解器版本、网格和计算环境仍会影响仿真结果。
 
 实际 `variation`、单位、频带覆盖或必需指标不完整时，案例会失败，不填零或切换到其他 sweep。`valid=false` 与 `target_met=false` 的含义不同：前者数据/评价不可用，后者可以是有效但未达标的结果。
 
@@ -213,18 +199,34 @@ $hh-rebuild-pcb，根据这个 Gerber/Drill 和叠层信息重建 AEDT 模型。
 
 ## 输出与 Dashboard
 
-任务输出到 `runs/<task>/<timestamp>/`，包括配置、日志、`cases.jsonl`、原始数据、CSV/Markdown 汇总、Dashboard snapshot，以及可选图片和 best 模型。具体文件随任务类型变化。
+每次运行都有独立的 `runs/<任务名>/<时间戳>/` 目录。先看结论，再按需要查证原始记录。
+
+| 想确认的内容 | 对应文件 |
+| --- | --- |
+| 目标是否达到、选中哪些尺寸、实际求解几次 | 优化看 `opt_report.md`，验证看 `val_report.md`，扫参看 `sweep_report.md` |
+| 逐点曲线、失败原因、导出复验及任务终态 | `cases.jsonl` 和各任务的 `*_data.jsonl` |
+| 复现实验所需的参数、工程和求解上下文 | `input_config.json`、`config.json` 和 `execution_manifest.json` |
+| 继续检查最终模型 | 成功导出后的 `*_best.aedt`，仅包含模型，重新读取场或曲线需要求解 |
+
+启动新任务时，可用 `--dashboard --dashboard-browser` 打开实时看板，`--no-dashboard-browser` 仅启动服务，`--no-dashboard` 关闭服务。也可单独查看已有的运行目录。将下面的 `$run` 换成实际目录，两条命令按需选择。
 
 ```powershell
-uv run python -m optimizer.cli <config> --dashboard --dashboard-browser
-uv run python -m optimizer.cli <config> --no-dashboard
-uv run python -m optimizer.cli <config> --no-dashboard-browser
+$run = 'runs/example_patch_opt/20260101_100000'
 
-# 只查看已有任务
-uv run python -m optimizer.dashboard.serve_dashboard --task-dir <run_dir>
+# 导出独立的交互式 HTML 文件。文件名必须尚未使用
+uv run python -m optimizer.dashboard.serve_dashboard --task-dir $run --export-html patch-review.html
+
+# 在本机启动服务，按终端打印的地址打开
+uv run python -m optimizer.dashboard.serve_dashboard --task-dir $run
 ```
 
-按服务输出的地址打开看板。`hfss-harness <config>` 和源码形式 `python optimizer/cli.py <config>` 使用同一 CLI；新任务不使用 `optimizer/main.py` 或 `optimizer/run_optimizer.py`。
+**看板读法**　先核对算法及停止原因。`Stopped` 可能只表示搜索已用完预算，设计是否达标看 `target_met`。再区分最近一次曲线、历史最佳和最终复验曲线。带内余量等于门限减去 S11，负值表示至少有一个采样点超限。门限随频率变化时，最小余量的位置可能与最差 S11 的位置不同。
+
+**比较每次求解**　单目标优化的实线显示历史最低分。点击“叠加逐次评分”可查看每个候选的实际评分，判断最优值不再变化时其他点的表现。在 S11 图上点击曲线或用方向键移动滑块，可在同一频率比较两次结果。选择“最小余量处”可跳回最接近门限或超限最多的采样点。
+
+**离线复盘**　双击导出的 HTML 即可检查数据，文件保留导出时的状态，关闭轮询和停止控制。导出文件包含任务名、参数和曲线，分享前请检查项目数据是否适合外发。
+
+`hfss-harness <config>` 和源码形式 `python optimizer/cli.py <config>` 使用同一 CLI；新任务不使用 `optimizer/main.py` 或 `optimizer/run_optimizer.py`。
 
 ## 目录结构与 Skills
 

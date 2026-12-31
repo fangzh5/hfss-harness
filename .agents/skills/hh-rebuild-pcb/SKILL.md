@@ -97,6 +97,14 @@ python -m optimizer.fabrication.cam_rebuild <package-dir> --temp-root <temp-dir>
 
 某些机器上AEDT非图形启动可能失败。保留失败诊断，先核对版本、传输与兼容Python环境；不要自动切换GUI绕过用户的无界面调试要求。需要用户视觉确认时才使用显式--gui。
 
+### 核对规划和重建结果
+
+先确认加工包内的 `stackup.json` 存在，或在规划时用 `--stackup` 指向已核实的叠层文件。`cam_import` 的 `--output` 必须是新路径。核对退出码、标准输出末条 JSON 和本次生成的计划文件。
+
+- 文件不存在或读取失败时，退出码为 1，输出 `failed`，可能没有计划文件。保留失败原因。
+- 结构化输入可读但缺少重建必需字段时，退出码为 2，读取 `needs_input` 中的 `missing`。
+- 退出码为 0 且计划为 `planned` 时仅完成离线规划。独立检查 `cam_rebuild` 的最终 `manifest.json`、`completed_geometry`、`saved_reopened`、重开差异、模型校验值和会话释放记录。电磁等效需另有求解证据。
+
 ## References
 
 - `references/environment.md`：环境依赖和排障。

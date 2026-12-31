@@ -1,36 +1,18 @@
-# Agent Reference
+# 任务配置与运行参考
 
-按需展开文档。根目录 `AGENT.md` 只放最小入口说明；这里放细节。
+先从[优化算法与预算](algorithms.md)选择搜索方法，或直接查看[扫参](#sweep)、[验证](#val)和[运行产物](#输出物)。本文按实际启动顺序说明入口、配置与结果。
 
-## 项目一句话
+## 入口与职责
 
-基于 HFSS / AEDT 的参数优化、扫参和单点验证工具，包含沿线条自动布置过孔、工程到Gerber的导出和按加工包重建几何，运行状态通过结果快照驱动Dashboard展示。
+| 命令或模块 | 用途 |
+| --- | --- |
+| `python -m optimizer.inspect_aedt` | 在求解前核对设计、变量、setup、sweep 和报告量 |
+| `python -m optimizer.cli <config>` | 解析配置、创建输出目录、记录日志，按需启动看板并执行任务 |
+| `optimizer/task_runner.py` | 组织仿真适配器、优化器和各类任务的生命周期 |
+| `python -m optimizer.dashboard.serve_dashboard --task-dir <run_dir>` | 读取一个任务的快照与记录，启动本地看板 |
+| 上一条命令追加 `--export-html report.html` | 将当前状态写入新的独立 HTML 文件后退出，无需运行服务或求解 |
 
-## 当前入口结构
-
-- `optimizer/cli.py`
-  - 唯一任务入口
-  - 源码与安装包都可使用 `python -m optimizer.cli <config>`；源码也支持原文件形式
-  - 负责：配置解析、输出目录、日志、dashboard 服务、浏览器打开、调用任务执行器
-- `optimizer/task_runner.py`
-  - 内部执行器
-  - 负责：读取配置、创建 adapter / algorithm、执行 `opt` / `sweep` / `val`、写运行产物
-- `optimizer/dashboard/serve_dashboard.py`
-  - 独立 dashboard 服务
-
-Dashboard runtime modes:
-
-- `opt`: full dashboard view
-- `sweep`: simplified dashboard view
-- `val`: simplified dashboard view
-- live state files: `opt_dashboard_state.json`, `sweep_dashboard_state.json`, `val_dashboard_state.json`
-
-兼容层：
-
-- `optimizer/main.py`
-- `optimizer/run_optimizer.py`
-
-它们只用于兼容旧导入，不应再当成新任务入口。
+`opt` 展示搜索历史、最终选点及复验，`sweep` 和 `val` 展示逐案结果。各自的快照名为 `opt_dashboard_state.json`、`sweep_dashboard_state.json` 和 `val_dashboard_state.json`。`main.py` 和 `run_optimizer.py` 仅作兼容入口。
 
 ## 目录语义
 
@@ -68,6 +50,10 @@ JSON中的相对工程路径按配置文件所在目录解析；相对 `optimiza
 
 模板使用标准模型的 `patch_x/patch_y`、Setup1/Sweep及59–61GHz评价频带，原扫频覆盖55–65GHz。它们是起点，换模型后仍需核对实际变量和求解设置；预检见 `python -m optimizer.inspect_aedt --help`。
 
+建议显式传入配置文件路径。只给文件名且存在多个候选时，CLI 会拒绝猜测。通过 wheel 安装且没有指定输出或工作目录时，默认在当前工作目录下创建 `runs` 和 `temp`。同一秒启动的任务会自动分配不同目录，显式指定已占用的运行标识或非空输出目录则会报错。
+
+频带以 GHz 表示，包含两个端点。优先读 AEDT 的原始单位，只有在已知单位且元数据缺失时才需要设置 `simulator.hfss.frequency_unit`，支持 `Hz`、`kHz`、`MHz`、`GHz` 和 `THz`。声明与元数据冲突、频带没有采样点或缺少有效的 dB 读数时，案例会失败。可用源信息中的 `frequency_unit_original` 和 `frequency_unit_origin` 追溯换算。
+
 ### opt
 
 - `task_type = "opt"`
@@ -98,14 +84,19 @@ JSON中的相对工程路径按配置文件所在目录解析；相对 `optimiza
   - `de` / `nsga2` / `pso` / `bo` / `cmaes`
 - `algorithm.strategy`
   - `de` 时常用 `jade`
+- `algorithm.advanced.seed`
+  - 可选整数，范围为 0 到 4294967295。重放时请保持算法、初始点、依赖版本和评价输入一致。
+- `algorithm.population_size`、`algorithm.population_multiplier`、`algorithm.max_iterations` 和 `algorithm.max_simulations`
+  - 设置时使用正整数。JADE 和 best1bin 的种群至少为 3，rand1bin 至少为 4。`early_stop_patience` 可以设为 0 以关闭提前停止。
 - `optimization.initial_point`
-  - 要从已知好点继续精修时填写
+  - 以参数定义顺序提供数组，或用参数名到数值的完整映射。数值按各参数声明的单位填写。缺项、多项、非有限值、越界或违反约束会在求解前报错。
 
 #### opt 规则
 
-- `DE/NSGA-II` 内部连续搜索，但实际仿真点按 `resolution` 量化
-- 量化后重复点直接复用结果，不重复仿真
-- 单参数依赖约束优先做单参数 repair，不默认整点丢弃
+- DE、BO、CMA-ES 和 NSGA-II 默认在内部连续搜索，评价前按 `resolution` 量化到界内的制造网格，网格从零起算。PSO 默认按离散网格处理。
+- `optimization.seed_initial_point` 默认为 `true`。BO 会检查已经导入的有效观测，避免再次求解已有的初始点。
+- 量化后相同的有效结果可以复用。`optimization.max_attempts` 限制候选次数，`algorithm.max_simulations` 限制实际启动的搜索求解，含启动后失败的求解。
+- 单参数依赖约束优先尝试修复该参数。准备多目标、热启动或算法对比时，参阅[算法配置示例](algorithms.md)。
 
 ### sweep
 
@@ -120,7 +111,7 @@ JSON中的相对工程路径按配置文件所在目录解析；相对 `optimiza
 - OAT一次扫描一个变量；grid扫描变量取值的笛卡尔积；explicit按给定组合执行
 - `study.max_cases` 限制点数；OAT点数为各变量点数之和，grid为乘积，explicit为条目数
 - 每个案例从同一份完整基线开始，结束后恢复参数及已配置的CAD观测
-- 当前主链会输出 `summary.json` 和 `sweep_summary.png`
+- 先看 `sweep_report.md` 中 S11 表现最好的参数组合。超过 20 个有效扫点时，完整指标保留在 `sweep_summary.csv`。
 
 例如两变量各3点，OAT为6例、grid为9例。设置 `study.mode="grid"` 即使用同一份变量表生成组合；explicit可省略变量表，直接提供 `study.cases`。
 
@@ -178,7 +169,7 @@ SHA256；不切换活动工程，不复制求解缓存。最终 best 导出成�
 - 完整批次中每个失败候选都有 `valid=false` 的结果槽位，包含索引、参数和原因；约束拒绝、无效缓存评价及求解失败均适用。DE/PSO 跳过失败分数但生成下一批；BO/代理模型不将失败点加入训练数据。NSGA-II 的失败成员不进入 Pareto 前沿或代表最优，跨代保留其无效标记。
 - CMA-ES 需要完整批次和有限分数；失败点的处罚严格大于同批有效分数，无法表示时明确失败，禁止失败点成为 best。
 - 全失败的完整批次也计一代，并可推进算法生成新候选；它同时受最大迭代数、连续失败、候选尝试、求解次数与时间预算限制，全部失败不能标记成功。未完成批次不提交为完整一代；`cases.jsonl` 的 `batch_finished` 记录计划/已评估/有效数量以及是否更新算法。
-- 0.2.0 不提供断点续跑或中断恢复入口。停止后保留已有结果和导出快照；重新启动使用新的任务目录和工作副本。案例内参数回滚与源工程保护继续生效。
+- 优化任务不会从上次停止的种群或迭代状态继续。停止后保留已有结果和导出快照；重新启动使用新的任务目录和工作副本。案例内参数回滚与源工程保护继续生效。
 - NSGA-II 在目标达到、求解预算或停机导致半批停止时，仅从已获得的有效结果和此前有效种群中选最终代表点；不补造未评估成员、不提交完整一代、不推进下一代。`partial_batch_best_selected` 记录来源；最终导出仍独立求解验证。跨代保留完整评价记录，包括 target、指标和原仿真编号。
 
 `simulator.hfss.close_desktop` 对 sweep 同样生效。只有确认工程/桌面已关闭才自动清理工作副本；
@@ -187,6 +178,8 @@ SHA256；不切换活动工程，不复制求解缓存。最终 best 导出成�
 
 ### opt
 
+- `opt_report.md` 和 `optimization_summary.json`，包含最终选点、达标状态、停止原因和实际求解次数
+- `cases.jsonl`、`execution_manifest.json` 和 `history_import_summary.json`，用于检查求解来源和历史导入
 - `config.json`
 - `opt_history.csv`
 - `opt_data.jsonl`
@@ -204,6 +197,7 @@ SHA256；不切换活动工程，不复制求解缓存。最终 best 导出成�
 - `config.json`
 - `sweep_data.jsonl`
 - `sweep_summary.csv`
+- `sweep_report.md`
 - `summary.json`
 - `sweep_summary.png`
 - `sweep_dashboard_state.json`
@@ -223,8 +217,10 @@ SHA256；不切换活动工程，不复制求解缓存。最终 best 导出成�
 - 多目标主路径使用 `NSGA-II`
 - `PSO` 保留，但不是默认主力
 - dashboard 只读运行产物，不参与优化逻辑
-- `cli.py` 会为 `opt / sweep / val` 都拉起 dashboard；其中 `sweep / val` 使用简化视图
-- 这里的默认行为属于 `cli.py`，不是 `AGENT.md` 的模板分流语义
+- `cli.py` 支持三类任务的看板，`sweep / val` 使用简化视图。禁用看板、静默运行或服务尚未就绪时，CLI 不输出可访问地址。
+- 回放时请保留 `cases.jsonl`。最后的任务终止事件记录实际停止原因，进度中的已处理数包括失败案例。导出复验另计，达到搜索上限后仍可能得到达标的 best。
+- 优化汇总中的 `history_loaded` 单列导入的观测数，`solve_attempts` 记录本轮搜索求解次数，`valid_simulations` 只计其中有效的结果。`attempts` 还包括被约束拒绝或命中缓存的候选。参数表显示最近一次的值，最终选点和复验状态单独展示。
+- 要再次启动相同配置，优先使用 `input_config.json`。检查固定运行标识、源路径和截止时间。展开后的 `config.json` 用于追溯本次任务，可能包含已使用的运行目录。
 
 ## 需要继续展开时看哪里
 
@@ -233,7 +229,7 @@ SHA256；不切换活动工程，不复制求解缓存。最终 best 导出成�
 - 配置校验：`optimizer/task_config.py`
 - 约束、量化、参数处理：`optimizer/core/parameter.py`
 - fitness：`optimizer/core/fitness.py`
-- 单目标算法：`optimizer/algorithms/de.py`
+- 单目标搜索实现位于 `optimizer/algorithms/` 下的 `de.py`、`bo.py`、`pso.py` 和 `cmaes.py`
 - 多目标算法：`optimizer/algorithms/nsga2.py`
 - HFSS 适配器：`optimizer/adapters/hfss_adapter.py`
 - OAT/grid/explicit案例生成：`optimizer/core/study.py`；扫参执行：`optimizer/sweep.py`
