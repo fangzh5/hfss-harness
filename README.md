@@ -19,7 +19,9 @@ uv run python -m optimizer.cli configs/example_patch_val.json
 | 复盘任务或导出可离线打开的看板 | [输出与 Dashboard](#输出与-dashboard) | 最终选点、S11 余量和停止原因 |
 | 创建过孔或处理 PCB 加工包 | [过孔规划](docs/via-planning.md) 和 [PCB 工作流](docs/pcb-stackup.md) | 层叠、孔层对和几何核验 |
 
-当前版本为 `0.2.0`。升级前请保留旧配置和运行目录，参阅 [迁移说明](docs/migration-0.2.0.md) 和 [更新日志](CHANGELOG.md)。
+当前源码版本为 `0.3.0`。从 0.2.0 升级时，请保留旧配置和运行目录，先看[更新日志](CHANGELOG.md#030)。更早版本的字段变化见[迁移说明](docs/migration-0.2.0.md)。
+
+**复核旧结果**　如果旧任务用 Hz 读取频率并在频带边缘接近门槛，请先用保存的原始曲线核对带内点数和两端的 S11。0.3.0 修正了单位换算后遗漏端点的问题。旧报告不会自动重算。
 
 ## 安装与依赖
 
@@ -60,10 +62,10 @@ uv sync --extra hfss --extra cmaes --extra cam --extra bo --extra dev
 
 ### 从 wheel 安装
 
-下载对应 Release 的 wheel，在已选好的 Python 环境中安装：
+可以在源码根目录用 `uv build --wheel` 生成 wheel。进入 `dist`，或进入保存了对应版本 wheel 的文件夹，在选好的 Python 环境中执行以下命令。
 
 ```powershell
-python -m pip install "./hfss_harness-0.2.0-py3-none-any.whl[hfss,cmaes,cam]"
+python -m pip install "./hfss_harness-0.3.0-py3-none-any.whl[hfss,cmaes,cam]"
 python -m optimizer.scaffold my_hfss_project
 cd my_hfss_project
 ```
