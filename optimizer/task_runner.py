@@ -1047,9 +1047,10 @@ def _csv_parameter_values(names, params):
 class OptimizationLogger:
     """Simple CSV logger for the optimization loop."""
 
-    def __init__(self, log_path: str, param_names: list):
+    def __init__(self, log_path: str, param_names: list, *, multi_objective: bool = False):
         self.log_path = log_path
         self.param_names = param_names
+        self.multi_objective = multi_objective
         self.sim_id = 0
         self.fp = open(log_path, "w", encoding="utf-8", newline="")
         self._writer = csv.writer(self.fp)
@@ -1074,7 +1075,9 @@ class OptimizationLogger:
         self._writer.writerow([
             "sim_id", "iter", "cost", "s11_max", "bandwidth", "s12_max", "target_met", "checkpoint",
             *self.component_columns, *self.raw_metric_columns, *self.adaptive_columns,
-            *self.objective_columns, *self.bo_columns, "sim_time", "stage", *(param_names or []),
+            *self.objective_columns, *self.bo_columns,
+            *(["multi_objective_metrics"] if self.multi_objective else []),
+            "sim_time", "stage", *(param_names or []),
         ])
         self.fp.flush()
 
@@ -1097,6 +1100,7 @@ class OptimizationLogger:
         sim_time: float = None,
         stage: str = "",
         sim_id: int = None,
+        objective_metrics: dict = None,
     ):
         component_costs = component_costs or {}
         raw_metrics = raw_metrics or {}
@@ -1140,6 +1144,14 @@ class OptimizationLogger:
             value = bo_diagnostics.get(key)
             parts.append(float(value) if value is not None else "N/A")
         parts.append(json.dumps(bo_diagnostics, separators=(",", ":")) if bo_diagnostics else "")
+        # Scalar cost columns cannot represent named constraints or a fourth objective.
+        # Store the evaluated values in history, independently of optional raw traces.
+        if self.multi_objective:
+            parts.append(json.dumps({
+                "objectives": list(objectives),
+                "objective_metrics": objective_metrics or {},
+                "constraint_details": raw_metrics,
+            }, separators=(",", ":"), allow_nan=False, default=float))
         parts.extend((float(sim_time) if sim_time is not None else "", stage))
         parts.extend(_csv_parameter_values(self.param_names or [], params))
         self._writer.writerow(parts)
@@ -1539,7 +1551,11 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
         json.dump({key: value for key, value in history_load_summary.items() if key != "raw_history"},
                   stream, ensure_ascii=False, indent=2, allow_nan=False)
 
-    logger = OptimizationLogger(os.path.join(task_output_dir, task_history_file_name(task_type)), param_mgr.get_param_names())
+    is_multi_objective = bool(getattr(algorithm, "is_multi_objective", False))
+    logger = OptimizationLogger(
+        os.path.join(task_output_dir, task_history_file_name(task_type)), param_mgr.get_param_names(),
+        multi_objective=is_multi_objective,
+    )
     resources.append(logger)
     raw_enabled = output_config.get("save_data", output_config.get("save_csv", True))
     data_logger = SimulationDataLogger(
@@ -1615,7 +1631,6 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
         print(f"Max simulations: {max_simulations}")
     print(f"Cache cleanup every: {cleanup_every}")
     print(f"Output dir: {task_output_dir}\n")
-    is_multi_objective = bool(getattr(algorithm, "is_multi_objective", False))
 
     if bool(opt_config.get("initial_cleanup_solution", False)):
         print("Initial solution cleanup requested before the first solve")
@@ -1832,6 +1847,7 @@ def _run_optimization_impl(config: dict, adapter: HFSSAdapter, param_mgr: Parame
                 adaptive_scales=getattr(fitness, "adaptive_scales", {}),
                 objectives=getattr(fitness, "objectives", []),
                 constraint_violation=getattr(fitness, "constraint_violation", None),
+                objective_metrics=(getattr(fitness, "extra_metrics", None) or {}).get("objective_metrics"),
                 bo_diagnostics=bo_diagnostics,
                 sim_time=outcome.duration_seconds,
                 stage=getattr(fitness, "stage_name", ""),

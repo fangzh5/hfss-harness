@@ -77,6 +77,7 @@ def test_optimization_log_csv_special_characters_and_checkpoint(tmp_path):
     with path.open(encoding="utf8", newline="") as fp:
         row, checkpoint = csv.DictReader(fp)
     assert row["bo_phase"] == phase and float(row["p,q"]) == 0.000000138
+    assert "multi_objective_metrics" not in row
     assert checkpoint["p,q"] == "" and checkpoint["checkpoint"] == "True"
 
 
@@ -162,3 +163,41 @@ def test_no_unrelated_curve_when_summary_came_from_another_run(tmp_path):
     state = rebuild_dashboard_snapshot(tmp_path)
     assert not state["s11Curves"]["best"]
     assert state["s11Curves"]["last"][0]["s11"] == -14
+
+
+def test_multi_objective_history_preserves_full_vector_and_named_metrics(tmp_path):
+    cfg = {"task_type": "opt", "target": {"multi_objective": {"enabled": True}}}
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf8")
+    log = OptimizationLogger(str(tmp_path / "opt_history.csv"), [], multi_objective=True)
+    goals = [-12.3, -13., -14., 1.0e-13]
+    named = dict(zip(['worst, "dB"', "mean", "edge", "gap"], goals))
+    try:
+        log.log(1, sum(goals) + 0.3, objectives=goals, constraint_violation=0.3,
+                raw_metrics={"coverage_gap": 0.1, "gain_shortfall": 0.2}, objective_metrics=named)
+    finally:
+        log.close()
+    current = rebuild_dashboard_snapshot(tmp_path)["current"]
+    assert current["objectives"] == goals
+    assert current["extra_metrics"]["objective_metrics"] == named
+    assert current["raw_metrics"] == {"coverage_gap": 0.1, "gain_shortfall": 0.2}
+
+
+@pytest.mark.parametrize("payload", [
+    None, "{", "[]", '{"objectives":[NaN]}',
+    '{"objectives":[-9,-7],"constraint_details":{"gap":true,"other":1},"objective_metrics":{}}',
+    '{"objectives":[-9,-7],"constraint_details":{"gap":2},"objective_metrics":{"score":NaN}}',
+    '{"objectives":[-9,-7],"constraint_details":{"gap":0},"objective_metrics":{}}',
+    '{"objectives":[-9,-8],"constraint_details":{"gap":2},"objective_metrics":{}}',
+])
+def test_old_or_damaged_multi_objective_rows_keep_scores_without_fake_details(tmp_path, payload):
+    cfg = {"task_type": "opt", "target": {"multi_objective": {"enabled": True}}}
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf8")
+    with (tmp_path / "opt_history.csv").open("w", encoding="utf8", newline="") as fp:
+        writer = csv.writer(fp)
+        writer.writerow(["sim_id", "iter", "cost", "objective_1", "objective_2", "constraint_violation",
+                         "coverage_cost", "coverage_gap_raw"] + ([] if payload is None else ["multi_objective_metrics"]))
+        writer.writerow([1, 1, -14., -9., -7., 2., 0., 0.] + ([] if payload is None else [payload]))
+    current = rebuild_dashboard_snapshot(tmp_path)["current"]
+    assert current["objectives"] == [-9., -7.]
+    assert current["constraint_violation"] == 2.
+    assert current["raw_metrics"] == current["component_costs"] == current["extra_metrics"] == {}

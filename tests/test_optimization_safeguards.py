@@ -142,7 +142,8 @@ def test_cache_reevaluates_raw_results_using_current_evaluator(tmp_path):
     assert evaluator.calls == 2
 
 
-def test_nsga_report_and_dashboard_do_not_mix_latest_pareto_and_verification_scores(tmp_path):
+@pytest.mark.parametrize("storage", [None, "csv", "jsonl"])
+def test_nsga_report_and_dashboard_do_not_mix_latest_pareto_and_verification_scores(tmp_path, storage):
     from optimizer.dashboard.state_bridge import rebuild_dashboard_snapshot
 
     class ChangingTrace(Adapter):
@@ -152,6 +153,8 @@ def test_nsga_report_and_dashboard_do_not_mix_latest_pareto_and_verification_sco
             return np.array([55., 60., 65.]), np.full(3, value), None
 
     task = config(tmp_path, method="nsga2", initial_point=[.2], save_best_on_exit=True, stop_on_target=False)
+    if storage:
+        task["output"].update(save_data=True, raw_data_format=storage)
     task["target"]["multi_objective"] = {"enabled": True,
         "objectives": [{"type": "s11_worst"}, {"type": "s11_avg"}]}
     task["algorithm"].update(max_simulations=2, population_size=4, advanced={"seed": 42})
@@ -165,7 +168,15 @@ def test_nsga_report_and_dashboard_do_not_mix_latest_pareto_and_verification_sco
     report = (tmp_path / "opt_report.md").read_text(encoding="utf8")
     assert "| s11_worst | -22.0000 |" in report and "| s11_avg | -22.0000 |" in report
     live = json.loads((tmp_path / "opt_dashboard_state.json").read_text(encoding="utf8"))
-    for state in (live, rebuild_dashboard_snapshot(tmp_path)):
+    # The log must be sufficient even with no live state or optional raw data.
+    (tmp_path / "opt_dashboard_state.json").unlink()
+    rebuilt = rebuild_dashboard_snapshot(tmp_path)
+    assert rebuilt["fitnessHistory"] == live["fitnessHistory"]
+    for state in (live, rebuilt):
+        assert state["current"]["component_costs"] == {}
+        assert state["current"]["raw_metrics"] == state["current"]["extra_metrics"]["constraint_details"]
+        assert state["current"]["raw_metrics"]["coverage_gap"] > 0
+        assert state["current"]["extra_metrics"]["objective_metrics"] == {"s11_worst": -8., "s11_avg": -8.}
         assert state["selection"]["objectives"] == [-22., -22.]
         assert state["selection"]["constraint_violation"] == 0
         assert state["current"]["objectives"] == [-8., -8.]

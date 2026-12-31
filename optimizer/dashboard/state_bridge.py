@@ -1360,6 +1360,30 @@ def _history_numbers(row, columns, prefix=""):
             if (number := _parse_log_float(row, key)) is not None}
 
 
+def _multi_objective_history(row: dict, objectives: list[float], extra: dict) -> list[float]:
+    """Keep legacy scores if the optional named breakdown is absent or incomplete."""
+    if not row.get("multi_objective_metrics"):
+        return objectives
+    try:
+        payload = json.loads(row["multi_objective_metrics"])
+        vector = payload["objectives"]
+        constraints = payload["constraint_details"]
+        named = payload["objective_metrics"]
+        if (not isinstance(vector, list) or not vector or vector[:3] != objectives
+                or not isinstance(constraints, dict) or not isinstance(named, dict)):
+            return objectives
+        values = [*vector, *constraints.values(), *named.values()]
+        if not all(type(v) in (int, float) and np.isfinite(float(v)) for v in values):
+            return objectives
+        violation = _parse_log_float(row, "constraint_violation")
+        if violation is not None and not np.isclose(sum(constraints.values()), violation, rtol=1e-12, atol=0):
+            return objectives
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return objectives
+    extra.update(constraint_details=constraints, objective_metrics=named)
+    return vector
+
+
 def _opt_record_id(row):
     """Ignore metadata and incomplete CSV/JSONL tails during a concurrent write."""
     value = row.get("sim_id")
@@ -1538,15 +1562,19 @@ def rebuild_dashboard_snapshot(task_output_dir: str | Path) -> Optional[dict[str
                 diagnostics = {"phase": row["bo_phase"], **{
                     key: _parse_log_float(row, "bo_" + key) for key in ("pred_mean", "pred_std", "abs_error")}}
             extra["bo_diagnostics"] = diagnostics
+        objectives = _extract_objectives(row)
+        if is_multi_objective:
+            objectives = _multi_objective_history(row, objectives, extra)
         fitness_history.append({
             "sim_id": sim_id,
             "iter_id": int(row["iter"]),
             "fitness": _parse_log_float(row, "cost"),
-            "component_costs": _history_numbers(row, COST_COLUMNS),
-            "raw_metrics": _history_numbers(row, RAW_METRIC_COLUMNS),
+            "component_costs": {} if is_multi_objective else _history_numbers(row, COST_COLUMNS),
+            "raw_metrics": (extra.get("constraint_details", {}) if is_multi_objective
+                            else _history_numbers(row, RAW_METRIC_COLUMNS)),
             "extra_metrics": extra,
             "constraint_violation": _parse_log_float(row, "constraint_violation"),
-            "objectives": _extract_objectives(row),
+            "objectives": objectives,
         })
 
     current = {}
