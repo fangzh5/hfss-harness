@@ -35,16 +35,13 @@ class DashboardCurveGridLayoutTests(unittest.TestCase):
             ),
         )
 
-    def test_theme_toggle_is_present_and_corner_anchored(self):
-        self.assertIn('data-theme-toggle="1"', self.html)
-        self.assertIn('id="theme-toggle-state"', self.html)
-        self.assertRegex(
-            self.css,
-            re.compile(
-                r"\.theme-toggle\s*\{[^}]*position:\s*fixed;[^}]*right:\s*16px;[^}]*bottom:\s*16px;",
-                re.DOTALL,
-            ),
-        )
+    def test_theme_toggle_is_in_the_header_without_covering_results(self):
+        header = self.html.split("</header>", 1)[0]
+        self.assertIn('data-theme-toggle="1"', header)
+        self.assertIn('id="theme-toggle-state"', header)
+        self.assertNotRegex(self.css, r"\.theme-toggle\s*\{[^}]*position:\s*fixed;")
+        self.assertIn('id="stop-message"', self.html)
+        self.assertIn('id="load-message"', self.html)
 
     def test_dashboard_javascript_defines_theme_persistence(self):
         self.assertIn("optimizer-dashboard-theme-preference", self.js)

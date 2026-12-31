@@ -38,20 +38,37 @@
   <main class="dashboard-shell">
     <header class="hero card">
       <div class="hero-copy">
-        <div class="eyebrow">Standalone module</div>
-        <h1>仿真优化看板</h1>
+        <div class="eyebrow">HFSS Harness</div>
+        <h1 id="dashboard-title">仿真看板</h1>
         <p class="hero-desc" id="dashboard-meta"></p>
       </div>
 
       <div class="hero-meta">
-        <div class="meta-pill" id="run-mode-pill">Static preview</div>
-        <div class="meta-subtitle" id="run-subtitle">静态布局预览，可切换到 Static JSON 或 Live polling</div>
+        <div class="hero-actions">
+          <div class="meta-pill" id="run-mode-pill">未选择任务</div>
+          <button
+            type="button"
+            class="theme-toggle"
+            id="theme-toggle"
+            data-theme-toggle="1"
+            aria-label="切换日间和夜间主题"
+            aria-pressed="false"
+          >
+            <span class="theme-toggle__label">主题</span>
+            <span class="theme-toggle__state" id="theme-toggle-state">自动</span>
+          </button>
+        </div>
+        <div class="meta-subtitle" id="run-subtitle">请指定任务目录或静态快照，或打开 <a href="?preview=1">示例预览</a>。</div>
+        <button type="button" class="action-button" id="retry-load" hidden>重新读取</button>
       </div>
     </header>
 
-    <section class="summary-grid" id="summary-grid" aria-label="run summary"></section>
+    <div id="load-message" class="dashboard-message card" role="status" hidden></div>
+    <div id="stop-message" class="dashboard-message card" role="alert" hidden></div>
+    <section class="overview-strip card" id="overview-strip" aria-label="优化结果速览" hidden></section>
+    <section class="summary-grid" id="summary-grid" aria-label="任务摘要"></section>
 
-    <section class="main-grid">
+    <section class="main-grid" hidden>
       <section class="stack stack-left chart-stack">
         <section class="panel card panel-wide">
           <div class="panel-head">
@@ -59,7 +76,9 @@
               <div class="panel-kicker">趋势图</div>
               <h2 id="trend-panel-title">Fitness 随仿真次数变化</h2>
             </div>
-            <div class="panel-note" id="trend-panel-note">单目标显示累计 best-so-far，多目标显示 Pareto front。</div>
+            <div class="panel-note" id="trend-panel-note">单目标显示历史最低分，多目标显示 Pareto 前沿。</div>
+            <button type="button" class="action-button" id="trend-actual"
+                    aria-controls="fitness-chart" aria-pressed="false" hidden>叠加逐次评分</button>
           </div>
           <div class="chart-shell">
             <div id="fitness-chart"></div>
@@ -74,6 +93,19 @@
             </div>
             <div class="panel-note" id="curve-panel-note">根据快照中可用的曲线自动收缩布局。</div>
           </div>
+          <section id="frequency-probe" class="frequency-probe" aria-label="S11 同频读数" hidden>
+            <div class="probe-values">
+              <label for="probe-slider">S11 读数</label>
+              <output id="probe-frequency" for="probe-slider" class="mono"></output>
+              <span id="probe-best"></span>
+              <span id="probe-last"></span>
+              <span id="probe-threshold"></span>
+            </div>
+            <div class="probe-controls">
+              <input type="range" min="0" step="1" id="probe-slider" aria-label="选择 S11 采样频点" />
+              <button type="button" class="action-button" id="probe-limit">最小余量处</button>
+            </div>
+          </section>
           <div class="curve-grid" id="curve-grid"></div>
         </section>
       </section>
@@ -85,8 +117,17 @@
               <div class="panel-kicker">参数视图</div>
               <h2>动态参数列表</h2>
             </div>
-            <div class="panel-note">VALUE 表示当前值，STATE 表示该参数是否参与优化。</div>
+            <div class="panel-note" id="parameter-note">当前值与参数范围</div>
+            <button type="button" class="action-button" id="parameter-detail"
+                    aria-controls="param-table" aria-expanded="false" hidden>显示全部列</button>
           </div>
+          <aside class="selection-summary" id="selection-summary" hidden aria-label="最终选点">
+            <div class="selection-heading">
+              <strong>最终选点</strong>
+              <span id="selection-verdict"></span>
+            </div>
+            <div class="selection-values mono" id="selection-values"></div>
+          </aside>
           <div class="table-wrap">
             <table class="param-table" id="param-table"></table>
           </div>
@@ -105,18 +146,6 @@
       </aside>
     </section>
   </main>
-
-  <button
-    type="button"
-    class="theme-toggle"
-    id="theme-toggle"
-    data-theme-toggle="1"
-    aria-label="切换日间和夜间主题"
-    aria-pressed="false"
-  >
-    <span class="theme-toggle__label">主题</span>
-    <span class="theme-toggle__state" id="theme-toggle-state">自动</span>
-  </button>
 
   <script src="./dashboard.js"></script>
 </body>

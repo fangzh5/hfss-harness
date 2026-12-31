@@ -1,17 +1,24 @@
-﻿(function () {
+(function () {
   const sampleState = {
     title: "case3_mvp Optimization Dashboard",
     meta: {
       source_name: "dipole-patch",
       task_name: "case3_mvp",
     },
-    subtitle: "静态布局预览 | 后续只替换数据源即可",
-    mode: "Static preview",
+    subtitle: "仅供预览，无实际求解任务",
+    mode: "示例数据",
+    task_type: "opt",
+    algorithm: { method: "de", strategy: "jade", display_name: "DE · JADE", seed: 2026, max_simulations: 30 },
+    runtime: {
+      processed_simulations: 18, completed_simulations: 18, failed_simulations: 0, max_simulations: 30,
+      export_verification_solve_attempts: 0, total_solve_attempts: 18, progress_percent: 60,
+      total_runtime_display: "01:24:16", last_sim_runtime_display: "00:04:08",
+    },
     optimization_mode: "single_objective",
     status: {
       label: "Running",
       tone: "running",
-      detail: "HFSS solve in progress",
+      detail: "示例任务，已评价 18 个设计",
     },
     current: {
       sim_id: 18,
@@ -21,11 +28,11 @@
       elapsed: "01:24:16",
     },
     metrics: {
-      best_s11: { value: -18.62, unit: "dB", note: "历史最优" },
-      last_s11: { value: -14.28, unit: "dB", note: "上一次仿真" },
-      best_s12: { value: -21.04, unit: "dB", note: "历史最优" },
-      last_s12: { value: -17.96, unit: "dB", note: "上一次仿真" },
-      fitness: { value: -18.62, unit: "cost", note: "当前最优适应度" },
+      best_s11: { value: -8.8, unit: "dB", note: "最优设计的带内最差值" },
+      last_s11: { value: -7.1, unit: "dB", note: "上一次仿真" },
+      best_s12: { value: -11.5, unit: "dB", note: "最优设计的带内最差值" },
+      last_s12: { value: -10.8, unit: "dB", note: "上一次仿真" },
+      fitness: { value: -15.62, unit: "cost", note: "最近一次有效评价" },
     },
     s11Curves: {
       threshold: -12,
@@ -88,7 +95,7 @@
           name: "stage_1",
           freq_band: [50, 67],
           s11_threshold: -12,
-          s12_threshold: -15,
+          s12_threshold: -20,
           bandwidth_target: 17.0,
           gain_min: null,
         },
@@ -181,20 +188,20 @@
       { sim_id: 5, iter_id: 2, fitness: -13.8 },
       { sim_id: 6, iter_id: 3, fitness: -14.7 },
       { sim_id: 7, iter_id: 3, fitness: -15.2 },
-      { sim_id: 8, iter_id: 4, fitness: -15.6 },
+      { sim_id: 8, iter_id: 4, fitness: -12.6 },
       { sim_id: 9, iter_id: 4, fitness: -16.1 },
       { sim_id: 10, iter_id: 4, fitness: -16.4 },
       { sim_id: 11, iter_id: 5, fitness: -16.9 },
       { sim_id: 12, iter_id: 5, fitness: -17.2 },
-      { sim_id: 13, iter_id: 5, fitness: -17.6 },
+      { sim_id: 13, iter_id: 5, fitness: -14.6 },
       { sim_id: 14, iter_id: 6, fitness: -17.8 },
       { sim_id: 15, iter_id: 6, fitness: -18.0 },
       { sim_id: 16, iter_id: 6, fitness: -18.12 },
       { sim_id: 17, iter_id: 6, fitness: -18.25 },
-      { sim_id: 18, iter_id: 6, fitness: -18.62 },
+      { sim_id: 18, iter_id: 6, fitness: -15.62 },
     ],
     events: [
-      { time: "12:06:41", message: "sim_id 18 完成，更新 best S11", severity: "success" },
+      { time: "12:06:41", message: "第 18 次求解完成，最低评分保持不变", severity: "success" },
       { time: "12:05:18", message: "iter_id 6 进入后半段评估", severity: "info" },
       { time: "12:02:33", message: "参数边界自动适配完成", severity: "info" },
       { time: "12:01:09", message: "checkpoint 写入成功", severity: "success" },
@@ -428,6 +435,8 @@
         ? "自动"
         : (resolvedTheme === "dark" ? "夜间" : "日间");
     }
+    // The SVG fills are resolved when drawn. A static task will not poll again.
+    if (trendState) redrawCharts();
     return { preference: normalizedPreference, theme: resolvedTheme };
   }
 
@@ -545,7 +554,7 @@
             return;
           }
           const numeric = toFiniteNumber(point[key]);
-          normalized[key] = numeric === null ? point[key] : numeric;
+          normalized[key] = numeric;
         });
 
         const candidateKeys = [fallbackKey, "s11", "s12", "s21", "value"];
@@ -623,13 +632,26 @@
       return fallback;
     }
 
-    for (const item of normalized.edge_points) {
+    for (const item of [...normalized.edge_points].reverse()) {
       if (Math.abs(numericFreq - item.freq) <= normalized.freq_tolerance) {
         return item.threshold;
       }
     }
 
     return normalized.interior_threshold ?? fallback;
+  }
+
+  // Use the same edge tolerance as optimizer.results, without changing the trace.
+  function thresholdFrequency(freq, low, high) {
+    for (const edge of [low, high]) {
+      if (Number.isFinite(edge) && Math.abs(freq - edge) <= 8 * Number.EPSILON * Math.abs(edge)) return edge;
+    }
+    return freq;
+  }
+
+  function inFrequencyBand(freq, low, high) {
+    return Number.isFinite(freq) && freq >= low - 8 * Number.EPSILON * Math.abs(low)
+      && freq <= high + 8 * Number.EPSILON * Math.abs(high);
   }
 
   function buildS11ThresholdSeries(points, profile, fallbackThreshold, band = null) {
@@ -644,14 +666,14 @@
     return source
       .map((point) => ({
         freq: point.freq,
-        threshold: getS11ThresholdAtFreq(point.freq, profile, fallbackThreshold),
+        threshold: getS11ThresholdAtFreq(thresholdFrequency(point.freq, bandMin, bandMax), profile, fallbackThreshold),
       }))
       .filter((item) => Number.isFinite(item.threshold))
       .filter((item) => {
         if (bandMin === null || bandMax === null) {
           return true;
         }
-        return item.freq >= bandMin && item.freq <= bandMax;
+        return inFrequencyBand(item.freq, bandMin, bandMax);
       });
   }
 
@@ -759,7 +781,7 @@
   }
 
   function normalizeDashboardState(state) {
-    const source = isPlainObject(state) ? state : sampleState;
+    const source = isPlainObject(state) ? state : {};
     const currentRaw = isPlainObject(source.current) ? source.current : {};
     const targetRaw = isPlainObject(source.target) ? source.target : {};
     const statusRaw = isPlainObject(source.status) ? source.status : {};
@@ -793,6 +815,20 @@
       stages: Array.isArray(targetRaw.stages) ? targetRaw.stages.map(normalizeStage) : [],
     };
     const optimizationMode = inferOptimizationMode(source.optimization_mode, target, paretoFront, objectives);
+    const fitnessHistory = normalizeHistory(source.fitnessHistory, optimizationMode);
+    const metrics = { ...metricsRaw };
+    if ((source.task_type || "opt") === "opt" && optimizationMode === "single_objective") {
+      // A legacy snapshot has only 'fitness' (the latest score). Never label it
+      // the historical minimum unless there is evidence in the history.
+      const minimum = fitnessHistory.reduce((best, item) => Math.min(best, item.fitness), Infinity);
+      metrics.best_fitness ??= {
+        value: Number.isFinite(minimum) ? minimum : null, unit: "cost", note: "历史最低分",
+      };
+      metrics.current_fitness ??= {
+        value: toFiniteNumber(currentRaw.fitness ?? metricsRaw.fitness?.value),
+        unit: "cost", note: "最近一次有效评价",
+      };
+    }
 
     return {
       ...source,
@@ -817,6 +853,10 @@
         active_sim_id: toFiniteNumber(runtimeRaw.active_sim_id ?? currentRaw.active_sim_id),
         active_iter_id: toFiniteNumber(runtimeRaw.active_iter_id ?? currentRaw.active_iter_id),
         completed_simulations: toFiniteNumber(runtimeRaw.completed_simulations ?? currentRaw.sim_id),
+        processed_simulations: toFiniteNumber(runtimeRaw.processed_simulations),
+        ...Object.fromEntries(["total_solve_attempts", "export_verification_solve_attempts", "cache_reused", "cache_rejected"]
+          .map((key) => [key, Number.isSafeInteger(runtimeRaw[key]) && runtimeRaw[key] >= 0 ? runtimeRaw[key] : null])),
+        failed_simulations: toFiniteNumber(runtimeRaw.failed_simulations),
         max_simulations: toFiniteNumber(runtimeRaw.max_simulations ?? algorithmRaw.max_simulations),
         progress_fraction: toFiniteNumber(runtimeRaw.progress_fraction),
         progress_percent: toFiniteNumber(runtimeRaw.progress_percent),
@@ -829,6 +869,8 @@
       },
       algorithm: {
         method: algorithmRaw.method || source.method || null,
+        display_name: typeof algorithmRaw.display_name === "string" ? algorithmRaw.display_name : null,
+        seed: Number.isInteger(algorithmRaw.seed) ? algorithmRaw.seed : null,
         population_size: toFiniteNumber(algorithmRaw.population_size),
         max_iterations: toFiniteNumber(algorithmRaw.max_iterations),
         max_simulations: toFiniteNumber(algorithmRaw.max_simulations ?? runtimeRaw.max_simulations),
@@ -847,14 +889,14 @@
         objectives: optimizationMode === "multi_objective" ? objectives : [],
         constraint_violation: optimizationMode === "multi_objective" ? toFiniteNumber(currentRaw.constraint_violation) : null,
       },
-      metrics: metricsRaw,
+      metrics,
       s11Curves,
       s12Curves: mergedS12Curves,
       s21Curves: normalizedS21Curves,
       pointingErrorCurves,
       target,
       parameters: Array.isArray(source.parameters) ? source.parameters : [],
-      fitnessHistory: normalizeHistory(source.fitnessHistory, optimizationMode),
+      fitnessHistory,
       paretoFront: optimizationMode === "multi_objective" ? paretoFront : [],
       events: Array.isArray(source.events) ? source.events : [],
     };
@@ -1005,7 +1047,20 @@
           0,
         )
       : 0;
-    return Math.max(definitionCount, currentCount, historyCount);
+    const selectedCount = Array.isArray(state?.selection?.objectives) ? state.selection.objectives.length : 0;
+    return Math.max(definitionCount, currentCount, historyCount, selectedCount);
+  }
+
+  function objectiveSummary(state) {
+    const selected = state.selection;
+    const final = isTerminal(state) && Array.isArray(selected?.objectives) && selected.objectives.length > 0
+      && selected.objectives.every(Number.isFinite) && Number.isFinite(selected.constraint_violation);
+    const record = final ? selected : state.current;
+    return {
+      label: final ? (selected.export_verified ? "最终复验" : "最终选点") : "最近一次评价",
+      values: Array.isArray(record?.objectives) ? record.objectives : [],
+      violation: toFiniteNumber(record?.constraint_violation),
+    };
   }
 
   function getCurrentPeakLossMetric(state) {
@@ -1037,16 +1092,20 @@
   }
 
   function getSimulationProgress(state) {
-    const completed = toFiniteNumber(state?.runtime?.completed_simulations ?? state?.current?.sim_id) ?? 0;
+    const successful = toFiniteNumber(state?.runtime?.completed_simulations);
+    const failed = toFiniteNumber(state?.runtime?.failed_simulations);
+    const completed = toFiniteNumber(state?.runtime?.processed_simulations) ?? successful ?? state?.current?.sim_id ?? 0;
     const activeSimId = toFiniteNumber(state?.runtime?.active_sim_id);
     const maxSimulations = toFiniteNumber(state?.runtime?.max_simulations ?? state?.algorithm?.max_simulations);
-    const inFlight = activeSimId !== null && activeSimId > completed;
+    const inFlight = Boolean(state?.runtime?.active_sim_started_at) && !state?.runtime?.finished_at && activeSimId !== null;
     let fraction = toFiniteNumber(state?.runtime?.progress_fraction);
     if (fraction === null && maxSimulations && maxSimulations > 0) {
       fraction = clamp(completed / maxSimulations, 0, 1);
     }
     return {
       completed,
+      successful,
+      failed,
       maxSimulations,
       activeSimId,
       inFlight,
@@ -1061,9 +1120,11 @@
     const percentLabel = progress.percent !== null ? `${formatNumber(progress.percent, 1)}%` : "N/A";
     const width = progress.fraction !== null ? `${Math.max(progress.fraction * 100, 2)}%` : "8%";
     const trackClass = progress.fraction !== null ? "" : " progress-track--indeterminate";
-    const meta = progress.inFlight
-      ? `已完成 ${completedLabel} 次，sim_id ${progress.activeSimId} 正在运行`
-      : `已完成 ${completedLabel} 次评估`;
+    // Older snapshots recorded the last sim_id, not the number of valid results.
+    const counts = progress.failed === null || progress.successful === null
+      ? `已处理 ${completedLabel} 次`
+      : `已处理 ${completedLabel} · 有效 ${progress.successful} · 失败 ${progress.failed}`;
+    const meta = progress.inFlight ? `${counts} · 正在运行 #${progress.activeSimId}` : counts;
     return {
       meta,
       valueHtml: `
@@ -1085,19 +1146,6 @@
       <article class="overview-item">
         <div class="overview-label">${escapeHtml(label)}</div>
         <div class="overview-value ${valueClass}">${escapeHtml(value ?? "N/A")}</div>
-        <div class="overview-meta">${escapeHtml(meta)}</div>
-      </article>
-    `;
-  }
-
-  function renderTimerOverviewItem({ label, role, value, meta = "", valueClass = "", startedAt = null, finishedAt = null, fallbackSeconds = null }) {
-    const startedAtAttr = startedAt ? ` data-started-at="${escapeHtml(String(startedAt))}"` : "";
-    const finishedAtAttr = finishedAt ? ` data-finished-at="${escapeHtml(String(finishedAt))}"` : "";
-    const fallbackSecondsAttr = fallbackSeconds !== null && fallbackSeconds !== undefined ? ` data-fallback-seconds="${escapeHtml(String(fallbackSeconds))}"` : "";
-    return `
-      <article class="overview-item">
-        <div class="overview-label">${escapeHtml(label)}</div>
-        <div class="overview-value ${valueClass}" data-runtime-role="${escapeHtml(role)}"${startedAtAttr}${finishedAtAttr}${fallbackSecondsAttr}>${escapeHtml(value ?? "N/A")}</div>
         <div class="overview-meta">${escapeHtml(meta)}</div>
       </article>
     `;
@@ -1141,64 +1189,77 @@
     runtimeTickerId = window.setInterval(refreshRuntimeLabels, 1000);
   }
 
-  function renderOverviewStrip(state) {
-    const strip = document.getElementById("overview-strip");
-    if (!strip) {
-      return;
+  function bandReadings(state) {
+    const { target, s11Curves } = state;
+    const band = getFrequencyBand(target.freq_band);
+    const rows = new Map();
+    for (const key of ["best", "last"]) {
+      for (const { freq, s11 } of s11Curves[key]) {
+        if (!Number.isFinite(s11)) continue;
+        if (!rows.has(freq)) {
+          const threshold = band && inFrequencyBand(freq, ...band)
+            ? getS11ThresholdAtFreq(thresholdFrequency(freq, ...band), target.s11_profile ?? target.multi_objective?.s11_profile,
+                target.s11_threshold ?? s11Curves.threshold) : null;
+          rows.set(freq, { freq, threshold, best: null, last: null });
+        }
+        rows.get(freq)[key] = s11;
+      }
     }
+    // Exact matches only. Never interpolate a measurement across independent grids.
+    const samples = Array.from(rows.values()).sort((a, b) => a.freq - b.freq);
+    let limiting = null, passed = 0, total = 0;
+    for (const point of samples) {
+      if (point.best === null || point.threshold === null) continue;
+      total += 1;
+      const margin = point.threshold - point.best;
+      if (margin >= 0) passed += 1;
+      if (!limiting || margin < limiting.margin) limiting = { freq: point.freq, margin };
+    }
+    return { samples, limiting, passed, total };
+  }
 
-    const multiObjective = isMultiObjective(state);
-    const current = state.current || {};
-    const runtime = state.runtime || {};
-    const activeSimId = runtime.active_sim_id ?? current.sim_id;
-    const activeIterId = runtime.active_iter_id ?? current.iter_id;
-    const isActiveSimulation = Boolean(runtime.active_sim_started_at) && !runtime.finished_at;
-    const currentSimLabel = isActiveSimulation ? "本次仿真" : "最近一次仿真";
-    const currentSimMeta = isActiveSimulation
-      ? `sim_id ${activeSimId ?? "N/A"} / iter ${activeIterId ?? "N/A"}`
-      : `sim_id ${current.sim_id ?? "N/A"} / iter ${current.iter_id ?? "N/A"}`;
-    const currentSimValue = isActiveSimulation
-      ? (runtime.current_sim_runtime_display || "00:00:00")
-      : (runtime.last_sim_runtime_display || "N/A");
+  function readableFrequency(freq) {
+    return Number(freq.toPrecision(12)) + " GHz";
+  }
 
-    const cells = [
-      renderOverviewItem(
-        "当前迭代",
-        `${current.sim_id ?? "N/A"} / ${current.iter_id ?? "N/A"}`,
-        "sim_id / iter_id",
-        "mono",
-      ),
-      `
-        <article class="overview-item">
-          <div class="overview-label">运行状态</div>
-          <div class="overview-value"><span class="pill ${statusToneClass(state.status?.tone || "running")}">${escapeHtml(state.status?.label ?? "N/A")}</span></div>
-          <div class="overview-meta">${escapeHtml(state.status?.detail || "当前任务状态")}</div>
-        </article>
-      `,
-      renderTimerOverviewItem({
-        label: currentSimLabel,
-        role: "current-sim",
-        value: currentSimValue,
-        meta: currentSimMeta,
-        valueClass: "mono",
-        startedAt: isActiveSimulation ? runtime.active_sim_started_at : null,
-        finishedAt: runtime.finished_at,
-        fallbackSeconds: isActiveSimulation ? runtime.current_sim_runtime_seconds : runtime.last_sim_runtime_seconds,
-      }),
-      renderTimerOverviewItem({
-        label: "总运行时间",
-        role: "total-runtime",
-        value: runtime.total_runtime_display || current.elapsed || "N/A",
-        meta: multiObjective ? "run start -> latest snapshot" : "run start -> final snapshot",
-        valueClass: "mono",
-        startedAt: runtime.run_started_at,
-        finishedAt: runtime.finished_at,
-        fallbackSeconds: runtime.total_runtime_seconds,
-      }),
-    ];
-
-    strip.innerHTML = cells.join("");
-    startRuntimeTicker();
+  function renderOverviewStrip(state, readings) {
+    const strip = document.getElementById("overview-strip");
+    const { runtime, selection } = state;
+    const { limiting, passed, total } = readings;
+    const terminal = isTerminal(state);
+    const selected = terminal && isPlainObject(selection?.params);
+    const known = selected && typeof selection.target_met === "boolean";
+    const search = runtime.processed_simulations;
+    const exports = runtime.export_verification_solve_attempts;
+    const combined = runtime.total_solve_attempts;
+    const items = [];
+    if ((state.task_type || "opt") === "opt") {
+      const verified = selection?.export_verified === true;
+      const outcome = known ? (selection.target_met ? "已达标" : "未达标") : (terminal ? "暂无判定" : "等待判定");
+      const detail = !selected ? (state.termination_label || state.status.detail || "等待评价")
+        : [state.termination_label, verified ? "已独立复验" : "无最终复验记录"].filter(Boolean).join(" · ");
+      items.push(renderOverviewItem("设计目标", outcome, detail,
+        known ? (selection.target_met ? "metric-pass" : "metric-miss") : ""));
+      const source = selection?.trace_source === "export_verification" ? "复验曲线"
+        : (selected ? "选点曲线" : "当前最优曲线");
+      if (limiting) {
+        items.push(renderOverviewItem("S11 达标采样点", passed + " / " + total,
+          source + " · " + formatBand(state.target.freq_band), "mono"));
+        const margin = limiting.margin;
+        items.push(renderOverviewItem("S11 最小余量",
+          (margin > 0 ? "+" : "") + formatNumber(margin, 2) + " dB",
+          readableFrequency(limiting.freq) + (margin < 0 ? " · 超过上限" : " · 满足上限"),
+          margin < 0 ? "mono metric-miss" : "mono metric-pass"));
+      }
+      if (combined !== null && search !== null && exports !== null && combined === search + exports) {
+        items.push(renderOverviewItem("求解合计", combined + " 次",
+          "搜索 " + search + " · 导出复验 " + exports, "mono"));
+      } else if (search !== null) {
+        items.push(renderOverviewItem("搜索求解", search + " 次", "不含导出复验", "mono"));
+      }
+    }
+    strip.hidden = !items.length;
+    strip.innerHTML = items.join("");
   }
 
   function renderSummary(state) {
@@ -1224,11 +1285,11 @@
     const hasSecondarySignal = hasCurveContent(s12Curves) || (s12Threshold !== undefined && s12Threshold !== null);
     const secondarySignalLabel = signalLabel(s12Curves.valueKey);
     const peakLossThreshold = state.target?.multi_objective?.peak_loss_threshold;
-    const currentObjectives = Array.isArray(state.current?.objectives) ? state.current.objectives : [];
+    const objectives = objectiveSummary(state);
     const objectiveSummaryRows = Array.from({ length: getObjectiveCount(state) }, (_, index) => renderSummaryRow({
       label: getObjectiveLabel(state, index),
-      meta: `representative ${getObjectiveLabel(state, index)}`,
-      value: formatNumber(currentObjectives[index], 3),
+      meta: objectives.label + " · 目标 " + (index + 1),
+      value: formatNumber(objectives.values[index], 3),
       valueClass: "mono",
     })).join("");
     const currentPeakLoss = getCurrentPeakLossMetric(state);
@@ -1236,9 +1297,16 @@
     const frontSize = getParetoFrontSize(state);
     const simProgress = getSimulationProgress(state);
     const simProgressRow = renderSimulationProgress(simProgress);
-    const fitnessMetric = formatMetric(state.metrics?.fitness);
     const algorithmMethod = String(state.algorithm?.method || "N/A");
     const isBoMethod = algorithmMethod.toLowerCase() === "bo";
+    const algorithmLabel = state.algorithm.display_name || algorithmMethod.toUpperCase();
+    const algorithmNote = state.algorithm.seed === null ? "搜索方法" : "随机种子 " + state.algorithm.seed;
+    const reuse = isBoMethod ? runtime.cache_rejected : runtime.cache_reused;
+    const cacheRow = reuse === null ? "" : renderSummaryRow({
+      label: isBoMethod ? "重复候选" : "缓存复用",
+      meta: isBoMethod ? "命中缓存后重新选点" : "以当前目标重新评分",
+      value: reuse + " 次", valueClass: "mono",
+    });
     const boDiagnostics = isPlainObject(current.extra_metrics?.bo_diagnostics) ? current.extra_metrics.bo_diagnostics : {};
     const boSummary = isPlainObject(boDiagnostics.summary) ? boDiagnostics.summary : {};
     const boHistoryLoaded = toFiniteNumber(state.algorithm?.history_loaded ?? boSummary.history_loaded) ?? 0;
@@ -1249,29 +1317,32 @@
       fallback: "FALLBACK",
     };
     const boPhase = boDiagnostics.phase ? (boPhaseMap[String(boDiagnostics.phase).toLowerCase()] || String(boDiagnostics.phase).toUpperCase()) : "N/A";
+    const boSource = {
+      seed: "指定初始点", initial: "Sobol 初始采样", bo: "采集函数优化",
+      bo_sobol: "重复候选后按采集值补点", fallback_random: "随机补点，无模型预测",
+    }[boDiagnostics.candidate_source] || "当前搜索阶段";
     const boObservations = toFiniteNumber(boSummary.observations);
     const boMaeValue = toFiniteNumber(boSummary.mae);
-    const bestFitnessValue = toFiniteNumber(state.metrics?.best_fitness?.value ?? state.metrics?.fitness?.value);
+    const bestFitnessValue = toFiniteNumber(state.metrics?.best_fitness?.value);
     const boMaePercentValue = boMaeValue !== null && bestFitnessValue !== null && Math.abs(bestFitnessValue) > 1e-12
       ? (boMaeValue / Math.abs(bestFitnessValue)) * 100.0
       : null;
     const boMaeDisplay = boMaePercentValue !== null ? `${formatNumber(boMaePercentValue, 1)}%` : "N/A";
     const boMaeMeta = boObservations !== null && boObservations > 0
-      ? `relative to best cost, ${boObservations} BO points`
-      : "waiting for BO observations";
+      ? `相对最低分绝对值，共 ${boObservations} 次预测`
+      : "等待可核对的预测";
     const stages = Array.isArray(state.target?.stages) ? state.target.stages : [];
     const bandLabel = formatBand(state.target?.freq_band);
     const bandwidthTarget = state.target?.bandwidth_target !== null && state.target?.bandwidth_target !== undefined
       ? `${formatNumber(state.target.bandwidth_target)} GHz`
       : "N/A";
-    const stageCount = String(stages.length || 1);
+    const stageCount = stages.length || 1;
     const stopRequested = Boolean(state.control?.stop_requested);
     const stopRequestedAt = state.control?.requested_at_iso || state.control?.requested_at || null;
-    const stopButtonLabel = stopRequested ? "已请求终止" : "请求终止";
-    const stopButtonDisabled = stopRequested || Boolean(runtime.finished_at);
-    const stopButtonMeta = stopRequestedAt
-      ? `requested @ ${stopRequestedAt}`
-      : "点击后在当前仿真完成后安全停止";
+    const stopButtonLabel = isTerminal(state) ? "已结束" : (stopRequested ? "已请求终止" : "请求终止");
+    const stopButtonDisabled = stopRequested || isTerminal(state);
+    const stopButtonMeta = isTerminal(state) ? "任务已结束，无需停止"
+      : (stopRequestedAt ? `已请求 · ${stopRequestedAt}` : "当前仿真完成后安全停止");
     const stopButtonHtml = `
       <button type="button" class="action-button ${stopRequested ? "action-button--armed" : ""}" ${stopButtonDisabled ? "disabled" : ""} data-stop-run-button="1">
         ${escapeHtml(stopButtonLabel)}
@@ -1299,11 +1370,11 @@
         <article class="card summary-card">
           <div class="summary-label">运行概览</div>
           <div class="summary-rows">
-            ${renderSummaryRow({ label: "运行状态", meta: state.status?.detail || "当前任务状态", valueHtml: runStatusHtml })}
+            ${renderSummaryRow({ label: "运行状态", meta: state.termination_label || state.status?.detail || "当前任务状态", valueHtml: runStatusHtml })}
             ${renderSummaryRow({ label: "当前扫描点", meta: "variable = value", value: sweepPointLabel, valueClass: "mono" })}
             ${renderSummaryRow({ label: "仿真进度", meta: simProgressRow.meta, valueHtml: simProgressRow.valueHtml })}
             ${renderSummaryRuntimeRow({ label: currentSimLabel, role: "current-sim", value: currentSimValue, meta: currentSimMeta, valueClass: "mono", startedAt: isActiveSimulation ? runtime.active_sim_started_at : null, finishedAt: runtime.finished_at, fallbackSeconds: isActiveSimulation ? runtime.current_sim_runtime_seconds : runtime.last_sim_runtime_seconds })}
-            ${renderSummaryRuntimeRow({ label: "总运行时间", role: "total-runtime", value: runtime.total_runtime_display || current.elapsed || "N/A", meta: runtime.finished_at ? "run start -> final snapshot" : "run start -> latest snapshot", valueClass: "mono", startedAt: runtime.run_started_at, finishedAt: runtime.finished_at, fallbackSeconds: runtime.total_runtime_seconds })}
+            ${renderSummaryRuntimeRow({ label: "总运行时间", role: "total-runtime", value: runtime.total_runtime_display || current.elapsed || "N/A", meta: runtime.finished_at ? "从启动到结束" : "从启动到当前", valueClass: "mono", startedAt: runtime.run_started_at, finishedAt: runtime.finished_at, fallbackSeconds: runtime.total_runtime_seconds })}
             ${renderSummaryRow({ label: "任务终止", meta: stopButtonMeta, valueHtml: stopButtonHtml })}
           </div>
         </article>
@@ -1313,7 +1384,7 @@
             ${renderSummaryRow({ label: "扫描变量", meta: "configured variables", value: (state.parameters || []).map((item) => item.name).filter(Boolean).join(", ") || "N/A" })}
             ${renderSummaryRow({ label: "分析频段", meta: `${(state.parameters || []).length || 0} variables`, value: bandLabel })}
             ${renderSummaryRow({ label: "S11 阈值", meta: "band max gate", value: s11ThresholdDisplay })}
-            ${hasSecondarySignal ? renderSummaryRow({ label: `${secondarySignalLabel} 阈值`, meta: "secondary gate", value: s12Threshold !== undefined && s12Threshold !== null ? `${formatNumber(s12Threshold)} dB` : "N/A" }) : ""}
+            ${hasSecondarySignal ? renderSummaryRow({ label: `${secondarySignalLabel} 阈值`, meta: "传输系数上限", value: s12Threshold !== undefined && s12Threshold !== null ? `${formatNumber(s12Threshold)} dB` : "N/A" }) : ""}
           </div>
         </article>
         <article class="card summary-card">
@@ -1335,11 +1406,11 @@
         <article class="card summary-card">
           <div class="summary-label">运行概览</div>
           <div class="summary-rows">
-            ${renderSummaryRow({ label: "运行状态", meta: state.status?.detail || "当前任务状态", valueHtml: runStatusHtml })}
+            ${renderSummaryRow({ label: "运行状态", meta: state.termination_label || state.status?.detail || "当前任务状态", valueHtml: runStatusHtml })}
             ${renderSummaryRow({ label: "当前案例", meta: "case name", value: current.case_name || "N/A", valueClass: "mono" })}
             ${renderSummaryRow({ label: "仿真进度", meta: simProgressRow.meta, valueHtml: simProgressRow.valueHtml })}
             ${renderSummaryRuntimeRow({ label: currentSimLabel, role: "current-sim", value: currentSimValue, meta: currentSimMeta, valueClass: "mono", startedAt: isActiveSimulation ? runtime.active_sim_started_at : null, finishedAt: runtime.finished_at, fallbackSeconds: isActiveSimulation ? runtime.current_sim_runtime_seconds : runtime.last_sim_runtime_seconds })}
-            ${renderSummaryRuntimeRow({ label: "总运行时间", role: "total-runtime", value: runtime.total_runtime_display || current.elapsed || "N/A", meta: runtime.finished_at ? "run start -> final snapshot" : "run start -> latest snapshot", valueClass: "mono", startedAt: runtime.run_started_at, finishedAt: runtime.finished_at, fallbackSeconds: runtime.total_runtime_seconds })}
+            ${renderSummaryRuntimeRow({ label: "总运行时间", role: "total-runtime", value: runtime.total_runtime_display || current.elapsed || "N/A", meta: runtime.finished_at ? "从启动到结束" : "从启动到当前", valueClass: "mono", startedAt: runtime.run_started_at, finishedAt: runtime.finished_at, fallbackSeconds: runtime.total_runtime_seconds })}
             ${renderSummaryRow({ label: "任务终止", meta: stopButtonMeta, valueHtml: stopButtonHtml })}
           </div>
         </article>
@@ -1349,7 +1420,7 @@
             ${renderSummaryRow({ label: "案例总数", meta: "configured validation cases", value: simProgress.maxSimulations !== null ? String(simProgress.maxSimulations) : "N/A", valueClass: "mono" })}
             ${renderSummaryRow({ label: "分析频段", meta: "target band", value: bandLabel })}
             ${renderSummaryRow({ label: "S11 阈值", meta: "band max gate", value: s11ThresholdDisplay })}
-            ${hasSecondarySignal ? renderSummaryRow({ label: `${secondarySignalLabel} 阈值`, meta: "secondary gate", value: s12Threshold !== undefined && s12Threshold !== null ? `${formatNumber(s12Threshold)} dB` : "N/A" }) : ""}
+            ${hasSecondarySignal ? renderSummaryRow({ label: `${secondarySignalLabel} 阈值`, meta: "传输系数上限", value: s12Threshold !== undefined && s12Threshold !== null ? `${formatNumber(s12Threshold)} dB` : "N/A" }) : ""}
           </div>
         </article>
         <article class="card summary-card">
@@ -1373,12 +1444,12 @@
           <div class="summary-rows">
             ${renderSummaryRow({
               label: "运行状态",
-              meta: state.status?.detail || "当前任务状态",
+              meta: state.termination_label || state.status?.detail || "当前任务状态",
               valueHtml: runStatusHtml,
             })}
             ${renderSummaryRow({
               label: "当前迭代",
-              meta: "sim_id / iter_id",
+              meta: "仿真编号 / 迭代轮次",
               value: `${current.sim_id ?? "N/A"} / ${current.iter_id ?? "N/A"}`,
               valueClass: "mono",
             })}
@@ -1401,7 +1472,7 @@
               label: "总运行时间",
               role: "total-runtime",
               value: runtime.total_runtime_display || current.elapsed || "N/A",
-              meta: runtime.finished_at ? "run start -> final snapshot" : "run start -> latest snapshot",
+              meta: runtime.finished_at ? "从启动到结束" : "从启动到当前",
               valueClass: "mono",
               startedAt: runtime.run_started_at,
               finishedAt: runtime.finished_at,
@@ -1420,32 +1491,33 @@
           <div class="summary-rows">
             ${renderSummaryRow({
               label: "Algorithm",
-              meta: "optimization method",
-              value: algorithmMethod.toUpperCase(),
+              meta: algorithmNote,
+              value: algorithmLabel,
               valueClass: "mono",
             })}
+            ${cacheRow}
             ${renderSummaryRow({
               label: "优化模式",
-              meta: "front search",
+              meta: "按非支配关系选择",
               value: "多目标 / Pareto",
             })}
             ${renderSummaryRow({
               label: "优化频段",
-              meta: `${stageCount} stages`,
+              meta: `共 ${stageCount} 个阶段`,
               value: bandLabel,
             })}
             ${renderSummaryRow({
               label: "S11 阈值",
-              meta: "main return loss gate",
+              meta: "目标频段内的上限",
               value: s11ThresholdDisplay,
             })}
-            ${renderSummaryRow({
-              label: "pointing_error 阈值",
-              meta: "multi-objective constraint",
-              value: state.target?.multi_objective?.pointing_error_threshold !== undefined && state.target?.multi_objective?.pointing_error_threshold !== null
-                ? `${formatNumber(state.target.multi_objective.pointing_error_threshold, 3)} deg`
-                : (peakLossThreshold !== undefined && peakLossThreshold !== null ? `${formatNumber(peakLossThreshold, 3)} dB` : "N/A"),
-            })}
+            ${state.target?.multi_objective?.pointing_error_threshold != null ? renderSummaryRow({
+              label: "指向误差上限", meta: "多目标约束",
+              value: formatNumber(state.target.multi_objective.pointing_error_threshold, 3) + "°",
+            }) : ""}
+            ${peakLossThreshold != null ? renderSummaryRow({
+              label: "峰值损失上限", meta: "多目标约束", value: formatNumber(peakLossThreshold, 3) + " dB",
+            }) : ""}
           </div>
         </article>
 
@@ -1459,30 +1531,30 @@
               valueClass: "mono",
             })}
             ${renderSummaryRow({
-              label: "constraint",
-              meta: "当前代表解约束违规",
-              value: formatNumber(state.current?.constraint_violation, 4),
+              label: "约束违反量",
+              meta: objectives.label,
+              value: objectives.violation === null ? "N/A" : formatNumber(objectives.violation, 4),
               valueClass: "mono",
             })}
             ${objectiveSummaryRows}
             ${renderSummaryRow({
-              label: "最差 S11",
+              label: state.selection?.trace_source === "export_verification" ? "最终复验 S11" : "最优设计 S11",
               meta: bestWorstS11.note,
               value: bestWorstS11.value,
               valueClass: "summary-accent",
             })}
-            ${renderSummaryRow({
-              label: "最差 pointing_error",
+            ${currentPointingError.value !== "N/A" ? renderSummaryRow({
+              label: "最近一次最大指向误差",
               meta: currentPointingError.note,
               value: currentPointingError.value,
               valueClass: "summary-accent",
-            })}
-            ${renderSummaryRow({
-              label: "最差 peak_loss",
+            }) : ""}
+            ${currentPeakLoss.value !== "N/A" ? renderSummaryRow({
+              label: "最近一次最大峰值损失",
               meta: currentPeakLoss.note,
               value: currentPeakLoss.value,
               valueClass: "summary-muted",
-            })}
+            }) : ""}
           </div>
         </article>
       `;
@@ -1496,12 +1568,12 @@
         <div class="summary-rows">
           ${renderSummaryRow({
             label: "运行状态",
-            meta: state.status?.detail || "当前任务状态",
+            meta: state.termination_label || state.status?.detail || "当前任务状态",
             valueHtml: runStatusHtml,
           })}
           ${renderSummaryRow({
             label: "当前迭代",
-            meta: "sim_id / iter_id",
+            meta: "仿真编号 / 迭代轮次",
             value: `${current.sim_id ?? "N/A"} / ${current.iter_id ?? "N/A"}`,
             valueClass: "mono",
           })}
@@ -1524,7 +1596,7 @@
             label: "总运行时间",
             role: "total-runtime",
             value: runtime.total_runtime_display || current.elapsed || "N/A",
-            meta: runtime.finished_at ? "run start -> final snapshot" : "run start -> latest snapshot",
+            meta: runtime.finished_at ? "从启动到结束" : "从启动到当前",
             valueClass: "mono",
             startedAt: runtime.run_started_at,
             finishedAt: runtime.finished_at,
@@ -1543,34 +1615,35 @@
         <div class="summary-rows">
           ${renderSummaryRow({
             label: "Algorithm",
-            meta: "optimization method",
-            value: algorithmMethod.toUpperCase(),
+            meta: algorithmNote,
+            value: algorithmLabel,
             valueClass: "mono",
           })}
+          ${cacheRow}
           ${renderSummaryRow({
             label: "优化模式",
-            meta: "single objective",
+            meta: "按综合评分选择",
             value: "单目标 / Fitness",
           })}
           ${renderSummaryRow({
             label: "优化频段",
-            meta: `${stageCount} stages`,
+            meta: `共 ${stageCount} 个阶段`,
             value: bandLabel,
           })}
           ${renderSummaryRow({
             label: "带宽目标",
-            meta: "target bandwidth",
+            meta: "要求的连续带宽",
             value: bandwidthTarget,
           })}
           ${renderSummaryRow({
             label: "S11 阈值",
-            meta: "main return loss gate",
+            meta: "目标频段内的上限",
             value: s11ThresholdDisplay,
           })}
           ${hasSecondarySignal
             ? renderSummaryRow({
               label: `${secondarySignalLabel} 阈值`,
-              meta: "secondary gate",
+              meta: "传输系数上限",
               value: s12Threshold !== undefined && s12Threshold !== null ? `${formatNumber(s12Threshold)} dB` : "N/A",
             })
             : ""}
@@ -1581,7 +1654,7 @@
         <div class="summary-label">结果摘要</div>
         <div class="summary-rows">
           ${renderSummaryRow({
-            label: "历史最佳 S11",
+            label: state.selection?.trace_source === "export_verification" ? "最终复验 S11" : "历史最佳 S11",
             meta: bestWorstS11.note,
             value: bestWorstS11.value,
             valueClass: "summary-accent",
@@ -1600,8 +1673,8 @@
             })
             : renderSummaryRow({
               label: "历史最佳 fitness",
-              meta: fitnessMetric.note || "best fitness",
-              value: fitnessMetric.value,
+              meta: bestFitnessMetric.note || "历史最低分",
+              value: bestFitnessMetric.value,
               valueClass: "mono",
             })}
           ${hasSecondarySignal
@@ -1612,14 +1685,14 @@
             })
             : renderSummaryRow({
               label: "当前 fitness",
-              meta: fitnessMetric.note || "current fitness",
-              value: fitnessMetric.value,
+              meta: currentFitnessMetric.note || "最近一次有效评价",
+              value: currentFitnessMetric.value,
               valueClass: "mono",
             })}
           ${isBoMethod
             ? renderSummaryRow({
               label: "BO Phase",
-              meta: "current BO stage",
+              meta: boSource,
               value: boPhase,
               valueClass: "mono",
             })
@@ -1627,7 +1700,7 @@
           ${isBoMethod
             ? renderSummaryRow({
               label: "History Loaded",
-              meta: "compatible BO history points",
+              meta: "通过来源校验的历史点",
               value: formatNumber(boHistoryLoaded, 0),
               valueClass: "mono",
             })
@@ -1650,13 +1723,13 @@
     const priority = [
       "name",
       "value",
+      "unit",
       "min",
       "max",
-      "unit",
+      "resolution",
       "mode",
       "step",
       "count",
-      "resolution",
       "constraint",
       "state",
     ];
@@ -1686,14 +1759,42 @@
     return labels[key] || key.toUpperCase();
   }
 
+  function renderSelection(state) {
+    const panel = document.getElementById("selection-summary");
+    const selected = state.selection;
+    const params = selected?.params;
+    panel.hidden = true;
+    if (!isTerminal(state) || !isPlainObject(params) || !Array.isArray(state.parameters)) return;
+    const entries = state.parameters.map(({ name, unit }) => {
+      const value = toFiniteNumber(params[name]);
+      return value === null ? null : [name, value, unit || ""];
+    });
+    if (!entries.length || entries.some((entry) => entry === null)) return;
+    const status = [];
+    if (Number.isInteger(selected.sim_id) && selected.sim_id > 0) status.push("来源 #" + selected.sim_id);
+    if (typeof selected.target_met === "boolean") status.push(selected.target_met ? "已达标" : "未达标");
+    if (selected.export_verified === true) status.push("已独立复验");
+    document.getElementById("selection-verdict").textContent = status.join(" · ");
+    const values = document.getElementById("selection-values");
+    values.replaceChildren(...entries.map(([name, value, unit]) => {
+      const span = document.createElement("span");
+      span.textContent = name + " = " + value + (unit ? " " + unit : "");
+      return span;
+    }));
+    panel.hidden = false;
+  }
+
   function renderParameterTable(parameters) {
     const table = document.getElementById("param-table");
+    const detail = document.getElementById("parameter-detail");
+    detail.hidden = true;
     if (!parameters || parameters.length === 0) {
       table.innerHTML = '<tr><td class="chart-empty">暂无参数数据</td></tr>';
       return;
     }
 
     const columns = collectParamColumns(parameters);
+    detail.hidden = columns.length <= 3;
     const headers = columns.map((key) => `<th>${escapeHtml(formatParamHeader(key))}</th>`).join("");
     const rows = parameters
       .map((param) => {
@@ -1727,115 +1828,6 @@
     table.innerHTML = `<thead><tr>${headers}</tr></thead><tbody>${rows}</tbody>`;
   }
 
-  function renderStatus(state) {
-    const stack = document.getElementById("status-stack");
-    if (!stack) {
-      return;
-    }
-    const current = state.current || {};
-    const runtime = state.runtime || {};
-    const multiObjective = isMultiObjective(state);
-    const fitnessMetric = formatMetric(state.metrics?.fitness);
-    const objectives = Array.isArray(current.objectives) ? current.objectives : [];
-    const frontSize = getParetoFrontSize(state);
-    const lastSimRuntime = runtime.last_sim_runtime_display || "N/A";
-    const totalRuntime = runtime.total_runtime_display || current.elapsed || "N/A";
-    if (multiObjective) {
-      const objectiveCount = getObjectiveCount(state);
-      const objectiveRows = Array.from({ length: objectiveCount }, (_, index) => `
-        <div class="kv-row">
-          <div class="kv-label">${escapeHtml(getObjectiveLabel(state, index))}</div>
-          <div class="kv-value mono">${escapeHtml(formatNumber(objectives[index], 4))}</div>
-        </div>
-      `).join("");
-      stack.innerHTML = `
-        <div class="kv-row">
-          <div class="kv-label">Pareto front</div>
-          <div class="kv-value mono">${escapeHtml(frontSize)}</div>
-        </div>
-        <div class="kv-row">
-          <div class="kv-label">constraint</div>
-          <div class="kv-value mono">${escapeHtml(formatNumber(current.constraint_violation, 4))}</div>
-        </div>
-        ${objectiveRows}
-        <div class="kv-row">
-          <div class="kv-label">本次仿真</div>
-          <div class="kv-value mono">${escapeHtml(lastSimRuntime)}</div>
-        </div>
-        <div class="kv-row">
-          <div class="kv-label">总运行时间</div>
-          <div class="kv-value mono">${escapeHtml(totalRuntime)}</div>
-        </div>
-      `;
-      return;
-    }
-    stack.innerHTML = `
-      <div class="kv-row">
-        <div class="kv-label">阶段</div>
-        <div class="kv-value mono">${escapeHtml(current.stage || "N/A")}</div>
-      </div>
-      <div class="kv-row">
-        <div class="kv-label">checkpoint</div>
-        <div class="kv-value mono">${escapeHtml(current.checkpoint ? "True" : "False")}</div>
-      </div>
-      <div class="kv-row">
-        <div class="kv-label">本次仿真</div>
-        <div class="kv-value mono">${escapeHtml(lastSimRuntime)}</div>
-      </div>
-      <div class="kv-row">
-        <div class="kv-label">总运行时间</div>
-        <div class="kv-value mono">${escapeHtml(totalRuntime)}</div>
-      </div>
-      <div class="kv-row">
-        <div class="kv-label">当前 fitness</div>
-        <div class="kv-value mono">${escapeHtml(fitnessMetric.value || "N/A")}</div>
-      </div>
-    `;
-  }
-
-  function renderTarget(state) {
-    const target = document.getElementById("target-list");
-    if (!target) {
-      return;
-    }
-    const info = state.target || {};
-    const stages = Array.isArray(info.stages) ? info.stages : [];
-    const multiObjective = isMultiObjective(state);
-    const secondaryCurves = getCurveDataset(state, ["s12Curves", "s21Curves"], "s12");
-    const hasSecondarySignal = hasCurveContent(secondaryCurves) || (info.s12_threshold !== undefined && info.s12_threshold !== null);
-    const secondarySignalLabel = signalLabel(secondaryCurves.valueKey);
-    const pointingErrorThreshold = info.multi_objective?.pointing_error_threshold;
-    const peakLossThreshold = info.multi_objective?.peak_loss_threshold;
-    const s11ThresholdDisplay = describeS11ThresholdProfile(info.s11_profile, info.s11_threshold, info.freq_band);
-    const rows = [
-      { label: "优化模式", value: multiObjective ? "多目标 / Pareto" : "单目标 / Fitness" },
-      { label: "频段", value: formatBand(info.freq_band) },
-      { label: "带宽目标", value: info.bandwidth_target !== null && info.bandwidth_target !== undefined ? `${formatNumber(info.bandwidth_target)} GHz` : "N/A" },
-      { label: "S11 阈值", value: s11ThresholdDisplay },
-      hasSecondarySignal ? { label: `${secondarySignalLabel} 阈值`, value: info.s12_threshold !== undefined && info.s12_threshold !== null ? `${formatNumber(info.s12_threshold)} dB` : "N/A" } : null,
-      multiObjective ? {
-        label: pointingErrorThreshold !== null && pointingErrorThreshold !== undefined ? "pointing_error 阈值" : "peak_loss 阈值",
-        value: pointingErrorThreshold !== null && pointingErrorThreshold !== undefined
-          ? `${formatNumber(pointingErrorThreshold, 3)} deg`
-          : (peakLossThreshold !== null && peakLossThreshold !== undefined ? `${formatNumber(peakLossThreshold, 3)} dB` : "N/A"),
-      } : null,
-      { label: "增益下限", value: info.gain_min !== null && info.gain_min !== undefined ? `${formatNumber(info.gain_min)} dBi` : "N/A" },
-      { label: "阶段数", value: stages.length ? String(stages.length) : "1" },
-    ].filter(Boolean);
-
-    target.innerHTML =
-      rows
-        .map(
-          (row) => `
-          <div class="target-row">
-            <div class="target-label">${escapeHtml(row.label)}</div>
-            <div class="target-value">${escapeHtml(row.value)}</div>
-          </div>
-        `,
-        )
-        .join("");
-  }
-
   function formatCurveSummary(points, valueKey = "s11", options = {}) {
     if (!Array.isArray(points) || points.length === 0) {
       return "N/A";
@@ -1854,6 +1846,52 @@
     return `${highlightMode} ${formatNumber(focus[valueKey], 2)} ${unit} @ ${formatNumber(focus.freq, 2)} GHz`;
   }
 
+  function getFrequencyBand(band) {
+    if (!Array.isArray(band) || band.length < 2) {
+      return null;
+    }
+    const start = toFiniteNumber(band[0]);
+    const end = toFiniteNumber(band[1]);
+    if (start === null || end === null || end < start) {
+      return null;
+    }
+    return [start, end];
+  }
+
+  function getCurveFrequencyDomain(datasets, fallbackBand = null) {
+    const frequencies = (datasets || []).flatMap((dataset) => [
+      ...(dataset?.best || []),
+      ...(dataset?.last || []),
+    ]).map((point) => toFiniteNumber(point.freq)).filter((freq) => freq !== null);
+    let xMin;
+    let xMax;
+    if (frequencies.length) {
+      xMin = frequencies.reduce((lowest, freq) => Math.min(lowest, freq), frequencies[0]);
+      xMax = frequencies.reduce((highest, freq) => Math.max(highest, freq), frequencies[0]);
+    } else {
+      [xMin, xMax] = getFrequencyBand(fallbackBand) || [0, 1];
+    }
+    if (xMin === xMax) {
+      const pad = Math.max(Math.abs(xMin) * 0.01, 0.01);
+      xMin -= pad;
+      xMax += pad;
+    }
+    return { xMin, xMax };
+  }
+
+  function formatFrequencyTick(value, interval) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) {
+      return "N/A";
+    }
+    const tolerance = Math.max(Math.abs(Number(interval) || 0) * 1e-6, 1e-12);
+    let digits = 0;
+    while (digits < 10 && Math.abs(numeric - Number(numeric.toFixed(digits))) > tolerance) {
+      digits += 1;
+    }
+    return String(Number(numeric.toFixed(digits)));
+  }
+
   function getBandWorstMetric(points, band, valueKey = "s11") {
     const source = Array.isArray(points) ? points : [];
     if (!source.length) {
@@ -1861,9 +1899,12 @@
     }
 
     const inBand = Array.isArray(band) && band.length >= 2
-      ? source.filter((point) => Number(point.freq) >= band[0] && Number(point.freq) <= band[1])
+      ? source.filter((point) => inFrequencyBand(Number(point.freq), band[0], band[1]))
       : source;
-    const candidates = inBand.length ? inBand : source;
+    if (!inBand.length) {
+      return { value: "N/A", note: "目标频段内无采样点" };
+    }
+    const candidates = inBand;
     const worst = candidates.reduce(
       (currentWorst, point) => (Number(point[valueKey]) > Number(currentWorst[valueKey]) ? point : currentWorst),
       candidates[0],
@@ -1871,7 +1912,7 @@
 
     return {
       value: `${formatNumber(worst[valueKey], 2)} dB`,
-      note: `band max @ ${formatNumber(worst.freq, 2)} GHz`,
+      note: "带内最差值 · " + readableFrequency(Number(worst.freq)),
     };
   }
 
@@ -1900,21 +1941,40 @@
     const dotStroke = themeColor("--chart-dot-stroke", "#ff7a95");
     const highlightFill = themeColor("--chart-highlight-fill", "#ffbf86");
     const bestLabelColor = themeColor("--chart-best-label", "#ffd8ba");
-    const width = 560;
-    const height = 248;
+    // A grid can still be narrower than its axis padding on the first layout.
+    const width = Math.max(200, container.clientWidth || 560);
+    const height = Math.max(140, container.clientHeight || 248);
+    const compact = width < 460;
     const padding = { left: 56, right: 22, top: 22, bottom: 42 };
     const plotWidth = width - padding.left - padding.right;
     const plotHeight = height - padding.top - padding.bottom;
     const xMin = options.xMin ?? sortedPoints[0].freq;
     const xMax = options.xMax ?? sortedPoints[sortedPoints.length - 1].freq;
     const yValues = sortedPoints.map((point) => Number(point[valueKey]));
-      const thresholdSeries = buildS11ThresholdSeries(sortedPoints, options.thresholdProfile, options.threshold, [
-        options.xMin,
-        options.xMax,
-      ]);
+    const targetBand = getFrequencyBand(options.targetBand);
+    const thresholdWindow = targetBand
+      ? [Math.max(xMin, targetBand[0]), Math.min(xMax, targetBand[1])]
+      : [xMin, xMax];
+    const hasThresholdWindow = thresholdWindow[0] <= thresholdWindow[1];
+    const thresholdPoints = hasThresholdWindow
+      ? [
+        ...sortedPoints.filter((point) => inFrequencyBand(point.freq, ...thresholdWindow)),
+        { freq: thresholdWindow[0] },
+        { freq: thresholdWindow[1] },
+        ...(normalizeS11Profile(options.thresholdProfile)?.edge_points || []),
+      ].sort((a, b) => a.freq - b.freq)
+      : [];
+    const thresholdSeries = buildS11ThresholdSeries(
+      thresholdPoints,
+      options.thresholdProfile,
+      options.threshold,
+      thresholdWindow,
+    );
     const thresholdValues = thresholdSeries.map((item) => Number(item.threshold)).filter((item) => Number.isFinite(item));
-    const yMinRaw = Math.min(...yValues, ...(thresholdValues.length ? thresholdValues : [options.threshold ?? Infinity]));
-    const yMaxRaw = Math.max(...yValues, ...(thresholdValues.length ? thresholdValues : [options.threshold ?? -Infinity]));
+    const yMinRaw = thresholdValues.reduce((min, x) => Math.min(min, x),
+      options.dataMin ?? yValues.reduce((a, b) => Math.min(a, b)));
+    const yMaxRaw = thresholdValues.reduce((max, x) => Math.max(max, x),
+      options.dataMax ?? yValues.reduce((a, b) => Math.max(a, b)));
     const yPad = Math.max((yMaxRaw - yMinRaw) * 0.18, 0.8);
     const yMin = yMinRaw - yPad;
     const yMax = yMaxRaw + yPad;
@@ -1946,6 +2006,17 @@
     defs.appendChild(gradient);
     svg.appendChild(defs);
 
+    if (targetBand && thresholdWindow[1] > thresholdWindow[0]) {
+      svg.appendChild(createSvgNode("rect", {
+        "data-role": "target-band",
+        x: xFor(thresholdWindow[0]),
+        y: padding.top,
+        width: xFor(thresholdWindow[1]) - xFor(thresholdWindow[0]),
+        height: plotHeight,
+        fill: themeColor("--chart-target-band", "rgba(142, 166, 216, 0.12)"),
+      }));
+    }
+
     for (let i = 0; i <= 4; i += 1) {
       const y = padding.top + (plotHeight / 4) * i;
       svg.appendChild(createSvgNode("line", {
@@ -1958,54 +2029,33 @@
       }));
     }
 
-      if (thresholdSeries.length) {
-        const thresholdPath = thresholdSeries
-          .map((point, index) => `${index === 0 ? "M" : "L"} ${xFor(point.freq)} ${yFor(point.threshold)}`)
-          .join(" ");
-        svg.appendChild(createSvgNode("path", {
-          d: thresholdPath,
+    if (thresholdSeries.length) {
+      const thresholdPath = thresholdSeries
+        .map((point, index) => `${index === 0 ? "M" : "L"} ${xFor(point.freq)} ${yFor(point.threshold)}`)
+        .join(" ");
+      svg.appendChild(createSvgNode("path", {
+        d: thresholdPath,
+        "data-role": "threshold",
         fill: "none",
         stroke: thresholdColor,
         "stroke-width": "1.6",
         "stroke-dasharray": "6 6",
       }));
 
-        const labelText = options.thresholdLabel
-          || (options.threshold !== undefined && options.threshold !== null
-            ? `threshold ${formatNumber(options.threshold, 2)} ${unitLabel}`
-            : `threshold profile ${unitLabel}`);
-        const lastThreshold = thresholdSeries[thresholdSeries.length - 1];
-        const tag = createSvgNode("text", {
-          x: width - padding.right - 4,
-          y: Math.max(yFor(lastThreshold.threshold) - 6, 18),
-        fill: thresholdLabelColor,
-        "font-size": "13",
-        "text-anchor": "end",
-        "font-family": "Cascadia Mono, Consolas, monospace",
-      });
-      tag.textContent = labelText;
-      svg.appendChild(tag);
-    } else if (options.threshold !== undefined && options.threshold !== null) {
-      const y = yFor(options.threshold);
-      svg.appendChild(createSvgNode("line", {
-        x1: padding.left,
-        x2: width - padding.right,
-        y1: y,
-        y2: y,
-        stroke: thresholdColor,
-        "stroke-width": "1.4",
-        "stroke-dasharray": "6 6",
-      }));
-
+      const labelText = options.thresholdLabel
+        || (options.threshold !== undefined && options.threshold !== null
+          ? `threshold ${formatNumber(options.threshold, 2)} ${unitLabel}`
+          : `threshold profile ${unitLabel}`);
+      const lastThreshold = thresholdSeries[thresholdSeries.length - 1];
       const tag = createSvgNode("text", {
-        x: width - padding.right - 4,
-        y: Math.max(y - 6, 18),
+        x: clamp(xFor(lastThreshold.freq) - 4, padding.left + 65, width - padding.right - 4),
+        y: Math.max(yFor(lastThreshold.threshold) - 6, 18),
         fill: thresholdLabelColor,
         "font-size": "13",
         "text-anchor": "end",
         "font-family": "Cascadia Mono, Consolas, monospace",
       });
-      tag.textContent = `threshold ${formatNumber(options.threshold, 2)} ${unitLabel}`;
+      tag.textContent = compact && labelText.length > 12 ? "分段上限" : labelText;
       svg.appendChild(tag);
     }
 
@@ -2026,21 +2076,21 @@
       d: pathData,
       fill: "none",
       stroke: `url(#${gradientId})`,
-      "stroke-width": "4",
+      "stroke-width": compact ? "2.4" : "3",
       "stroke-linecap": "round",
       "stroke-linejoin": "round",
     }));
 
-    const highlightValue = highlightMode === "max" ? Math.max(...yValues) : Math.min(...yValues);
+    const highlightValue = yValues.reduce((a, b) => highlightMode === "max" ? Math.max(a, b) : Math.min(a, b));
     pointsWithCoords.forEach((point) => {
       const isBest = point[valueKey] === highlightValue;
       svg.appendChild(createSvgNode("circle", {
         cx: point.x,
         cy: point.y,
-        r: isBest ? "5.8" : "4.2",
+        r: isBest ? "4.5" : (compact ? "2.1" : "3.2"),
         fill: isBest ? highlightFill : dotFill,
         stroke: isBest ? highlightFill : dotStroke,
-        "stroke-width": "2.4",
+        "stroke-width": compact ? "1.35" : "1.8",
       }));
     });
 
@@ -2048,14 +2098,15 @@
     xTicks.forEach((value) => {
       const x = xFor(value);
       const label = createSvgNode("text", {
+        "data-role": "frequency-tick",
         x,
         y: height - 16,
         fill: axisLabelColor,
         "font-size": "13",
-        "text-anchor": "middle",
+        "text-anchor": value === xMax ? "end" : "middle",
         "font-family": "Cascadia Mono, Consolas, monospace",
       });
-      label.textContent = `${formatNumber(value, 0)}`;
+      label.textContent = formatFrequencyTick(value, xRange / 2);
       svg.appendChild(label);
     });
 
@@ -2063,13 +2114,14 @@
     for (let i = 0; i <= yTicks; i += 1) {
       const value = yMin + ((yMax - yMin) / yTicks) * i;
       const label = createSvgNode("text", {
-        x: 12,
+        x: 3,
         y: yFor(value) + 4,
         fill: axisLabelColor,
         "font-size": "13",
         "font-family": "Cascadia Mono, Consolas, monospace",
       });
-      label.textContent = formatNumber(value, 2);
+      const formatted = formatNumber(value, 2);
+      label.textContent = formatted.length > 8 ? value.toExponential(1) : formatted;
       svg.appendChild(label);
     }
 
@@ -2087,10 +2139,80 @@
       "font-family": "Cascadia Mono, Consolas, monospace",
     });
     bestTag.textContent = `${highlightMode} ${formatNumber(bestPoint[valueKey], 2)} ${unitLabel}`;
-    svg.appendChild(bestTag);
+    if (!compact) svg.appendChild(bestTag);
+    if (valueKey === "s11") {
+      svg.positionForFrequency = xFor;
+      svg.appendChild(createSvgNode("line", {
+        "data-role": "probe", x1: -1, x2: -1, y1: padding.top, y2: padding.top + plotHeight,
+        stroke: "currentColor", "stroke-width": 1.8, "stroke-dasharray": "4 4", opacity: 0.7,
+      }));
+    }
 
     container.innerHTML = "";
     container.appendChild(svg);
+  }
+
+  let probeRun = null;
+  let probeFreq = null;
+
+  function renderFrequencyProbe(state, { samples, limiting }) {
+    const panel = document.getElementById("frequency-probe");
+    panel.hidden = samples.length === 0;
+    if (panel.hidden) return;
+    const run = JSON.stringify([state.meta.source_name, state.meta.task_name, state.runtime.run_started_at]);
+    if (run !== probeRun) probeFreq = null;
+    probeRun = run;
+    const input = document.getElementById("probe-slider");
+    const limit = document.getElementById("probe-limit");
+    input.max = String(samples.length - 1);
+    input.disabled = samples.length < 2;
+    limit.hidden = !limiting;
+    const graphs = [...document.querySelectorAll("#s11-best-chart svg, #s11-last-chart svg")];
+    const db = (v) => Number.isFinite(v) ? formatNumber(v, 2) + " dB" : "无采样";
+    const display = (index) => {
+      const row = samples[index];
+      input.value = String(index);
+      const label = readableFrequency(row.freq);
+      const best = (state.selection?.trace_source === "export_verification" ? "复验 " : "最优 ") + db(row.best);
+      const last = "最近 " + db(row.last);
+      const gate = row.threshold === null ? "" : "上限 " + db(row.threshold);
+      document.getElementById("probe-frequency").textContent = label;
+      document.getElementById("probe-best").textContent = best;
+      document.getElementById("probe-last").textContent = last;
+      document.getElementById("probe-threshold").textContent = gate;
+      input.setAttribute("aria-valuetext", [label, best, last, gate].filter(Boolean).join("，"));
+      graphs.forEach((svg) => {
+        const mark = svg.querySelector('[data-role="probe"]');
+        const x = svg.positionForFrequency(row.freq);
+        mark.setAttribute("x1", x);
+        mark.setAttribute("x2", x);
+      });
+    };
+    const select = (index) => {
+      probeFreq = samples[index].freq;
+      display(index);
+    };
+    input.oninput = () => select(Number(input.value));
+    limit.onclick = () => {
+      probeFreq = null;
+      display(samples.findIndex((point) => point.freq === limiting.freq));
+    };
+    for (const svg of graphs) {
+      svg.onclick = (event) => {
+        const matrix = svg.getScreenCTM();
+        if (!matrix) return;
+        const { x } = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+        let nearest = 0;
+        for (let i = 1; i < samples.length; i++) {
+          if (Math.abs(svg.positionForFrequency(samples[i].freq) - x) <
+              Math.abs(svg.positionForFrequency(samples[nearest].freq) - x)) nearest = i;
+        }
+        select(nearest);
+      };
+    }
+    const preferred = probeFreq ?? limiting?.freq;
+    const index = samples.findIndex((point) => point.freq === preferred);
+    display(index < 0 ? Math.floor(samples.length / 2) : index);
   }
 
   function renderCurveComparison(state) {
@@ -2101,17 +2223,18 @@
     const s11Curves = getCurveDataset(state, ["s11Curves"], "s11");
     const s12Curves = getCurveDataset(state, ["s12Curves", "s21Curves"], "s12");
     const pointingCurves = getCurveDataset(state, ["pointingErrorCurves"], "value");
-    const xBand = Array.isArray(target.freq_band) ? target.freq_band : null;
+    const xBand = getFrequencyBand(target.freq_band);
+    const frequencyDomain = getCurveFrequencyDomain([s11Curves, s12Curves, pointingCurves], xBand);
     const curveFamilies = [
       {
         family: "s11",
         label: signalLabel(s11Curves.valueKey),
         dataset: s11Curves,
         range: {
-          xMin: xBand ? xBand[0] : ((s11Curves.best.length || s11Curves.last.length) ? Math.min(...[...s11Curves.best, ...s11Curves.last].map((p) => p.freq)) : 0),
-          xMax: xBand ? xBand[1] : ((s11Curves.best.length || s11Curves.last.length) ? Math.max(...[...s11Curves.best, ...s11Curves.last].map((p) => p.freq)) : 1),
-          threshold: s11Curves.threshold ?? target.s11_threshold ?? null,
-          thresholdProfile: target.s11_profile ?? null,
+          ...frequencyDomain,
+          targetBand: xBand,
+          threshold: target.s11_threshold ?? s11Curves.threshold ?? null,
+          thresholdProfile: target.s11_profile ?? target.multi_objective?.s11_profile ?? null,
           thresholdLabel: describeS11ThresholdProfile(target.s11_profile, target.s11_threshold, target.freq_band),
           valueKey: s11Curves.valueKey,
           unitLabel: "dB",
@@ -2131,8 +2254,8 @@
         label: signalLabel(s12Curves.valueKey),
         dataset: s12Curves,
         range: {
-          xMin: xBand ? xBand[0] : ((s12Curves.best.length || s12Curves.last.length) ? Math.min(...[...s12Curves.best, ...s12Curves.last].map((p) => p.freq)) : 0),
-          xMax: xBand ? xBand[1] : ((s12Curves.best.length || s12Curves.last.length) ? Math.max(...[...s12Curves.best, ...s12Curves.last].map((p) => p.freq)) : 1),
+          ...frequencyDomain,
+          targetBand: xBand,
           threshold: s12Curves.threshold ?? target.s12_threshold ?? target.s21_threshold ?? null,
           valueKey: s12Curves.valueKey,
           unitLabel: "dB",
@@ -2154,8 +2277,8 @@
         label: "pointing_error",
         dataset: pointingCurves,
         range: {
-          xMin: xBand ? xBand[0] : ((pointingCurves.best.length || pointingCurves.last.length) ? Math.min(...[...pointingCurves.best, ...pointingCurves.last].map((p) => p.freq)) : 0),
-          xMax: xBand ? xBand[1] : ((pointingCurves.best.length || pointingCurves.last.length) ? Math.max(...[...pointingCurves.best, ...pointingCurves.last].map((p) => p.freq)) : 1),
+          ...frequencyDomain,
+          targetBand: xBand,
           threshold: pointingCurves.threshold ?? target.multi_objective?.pointing_error_threshold ?? null,
           valueKey: pointingCurves.valueKey,
           unitLabel: "deg",
@@ -2175,10 +2298,16 @@
     const panels = [];
     curveFamilies.forEach((familyConfig) => {
       const { family, label, dataset, range, colors, summary } = familyConfig;
+      // Use one vertical scale per signal so a change in depth is visible.
+      const values = [...dataset.best, ...dataset.last].map((point) => point[dataset.valueKey]).filter(Number.isFinite);
+      if (values.length) {
+        range.dataMin = values.reduce((a, b) => Math.min(a, b));
+        range.dataMax = values.reduce((a, b) => Math.max(a, b));
+      }
       if (dataset.best.length) {
         panels.push({
           id: `${family}-best`,
-          title: `最优 ${label}`,
+          title: (state.selection?.trace_source === "export_verification" ? "最终复验 " : "最优 ") + label,
           points: dataset.best,
           valueKey: dataset.valueKey,
           summary,
@@ -2215,7 +2344,7 @@
     if (panelNote) {
       const hasPointing = panels.some((panel) => panel.title.includes("pointing_error"));
       panelNote.textContent = panels.length
-        ? (hasPointing ? "已根据快照自动显示可用的 S 参数与 pointing error 曲线。" : "已根据快照自动显示可用的 S 参数曲线。")
+        ? `${hasPointing ? "显示完整的 S 参数与 pointing error 曲线。" : "显示完整 S 参数曲线。"}横轴单位 GHz。${xBand ? "阴影表示目标频段。" : ""}`
         : "当前快照未提供可绘制的频率曲线。";
     }
 
@@ -2261,7 +2390,7 @@
     const normalized = items
       .map((point, index) => {
         const simId = Number(point?.sim_id ?? index + 1);
-        const fitness = Number(point?.fitness);
+        const fitness = toFiniteNumber(point?.fitness);
         return {
           ...point,
           sim_id: Number.isFinite(simId) ? simId : index + 1,
@@ -2282,7 +2411,36 @@
     });
   }
 
+  let trendState = null;
+  let trendWidth = 0;
+  let curveWidth = 0;
+  let showEvaluations = false;
+
+  function redrawCharts() {
+    renderCurveComparison(trendState);
+    renderFrequencyProbe(trendState, bandReadings(trendState));
+    renderChart(trendState);
+  }
+
+  function trendDimensions(container) {
+    const width = clamp(container.clientWidth || 760, 280, 1100);
+    return { width, height: clamp(Math.round(width * 0.38), 224, 420) };
+  }
+
   function renderChart(state) {
+    trendState = state;
+    trendWidth = document.getElementById("fitness-chart").clientWidth;
+    curveWidth = document.getElementById("curve-grid").clientWidth;
+    const toggle = document.getElementById("trend-actual");
+    const supportsActual = (state.task_type || "opt") === "opt" && !isMultiObjective(state);
+    const showActual = supportsActual && showEvaluations;
+    toggle.hidden = !supportsActual || !state.fitnessHistory?.length;
+    toggle.setAttribute("aria-pressed", String(showActual));
+    toggle.textContent = showActual ? "只看历史最低" : "叠加逐次评分";
+    if (supportsActual) {
+      document.getElementById("trend-panel-note").textContent = showActual
+        ? "实线为历史最低分，菱形为各次评分。" : "每次求解后的历史最低分，越低越好。";
+    }
     if (isMultiObjective(state)) {
       if (getObjectiveCount(state) <= 1) {
         renderSingleObjectiveParetoChart(state);
@@ -2298,9 +2456,8 @@
       return;
     }
 
-    const width = 1100;
-    const height = 420;
-    const padding = { left: 64, right: 26, top: 28, bottom: 54 };
+    const { width, height } = trendDimensions(container);
+    const padding = { left: 80, right: 24, top: 26, bottom: 42 };
     const axisLabelColor = themeColor("--chart-axis-text", "#a9949b");
     const plotWidth = width - padding.left - padding.right;
     const plotHeight = height - padding.top - padding.bottom;
@@ -2309,9 +2466,8 @@
       container.innerHTML = '<div class="chart-empty">暂无 fitness 历史数据</div>';
       return;
     }
-    const values = series.map((point) => Number(point.bestFitness));
-    const minY = Math.min(...values);
-    const maxY = Math.max(...values);
+    const minY = series[series.length - 1].bestFitness;
+    const maxY = showActual ? series.reduce((top, p) => Math.max(top, p.fitness), minY) : series[0].bestFitness;
     const yPad = Math.max((maxY - minY) * 0.18, 0.3);
     const yMin = minY - yPad;
     const yMax = maxY + yPad;
@@ -2393,6 +2549,8 @@
     svg.appendChild(line);
 
     points.forEach((point) => {
+      const title = createSvgNode("title");
+      title.textContent = `#${point.sim_id} · 本次 ${formatNumber(point.fitness, 4)} · 历史最低 ${formatNumber(point.bestFitness, 4)}`;
       const dot = createSvgNode("circle", {
         cx: point.x,
         cy: point.y,
@@ -2401,7 +2559,20 @@
         stroke: point.sim_id === state.current?.sim_id ? themeColor("--chart-highlight-stroke", "#ffbf86") : themeColor("--chart-dot-stroke", "#ff7a95"),
         "stroke-width": "3",
       });
+      dot.appendChild(title);
       svg.appendChild(dot);
+      if (showActual) {
+        const x = point.x, y = yFor(point.fitness);
+        const actual = createSvgNode("path", {
+          "data-role": "evaluation", d: `M ${x} ${y - 5} l 5 5 -5 5 -5 -5 Z`,
+          fill: themeColor("--accent-3", "#509bad"), stroke: themeColor("--chart-dot-fill", "#140d13"),
+          "stroke-width": "1.2",
+        });
+        const detail = createSvgNode("title");
+        detail.textContent = title.textContent;
+        actual.appendChild(detail);
+        svg.appendChild(actual);
+      }
     });
 
     const xTicks = buildAdaptiveXAxisTicks(xMin, xMax, plotWidth);
@@ -2432,13 +2603,15 @@
       const value = yMin + ((yMax - yMin) / yTicks) * i;
       const y = yFor(value);
       const label = createSvgNode("text", {
-        x: 16,
+        x: padding.left - 10,
         y: y + 4,
         fill: axisLabelColor,
+        "text-anchor": "end",
         "font-size": "14",
         "font-family": "Cascadia Mono, Consolas, monospace",
       });
-      label.textContent = formatNumber(value, 2);
+      const formatted = formatNumber(value, 2);
+      label.textContent = formatted.length > 8 ? value.toExponential(1) : formatted;
       svg.appendChild(label);
     }
 
@@ -2450,7 +2623,8 @@
       "font-size": "14",
       "font-family": "Cascadia Mono, Consolas, monospace",
     });
-    bestLabel.textContent = `best ${formatNumber(bestPoint.bestFitness, 2)}`;
+    const bestText = formatNumber(bestPoint.bestFitness, 2);
+    bestLabel.textContent = "最低 " + (bestText.length > 10 ? bestPoint.bestFitness.toExponential(2) : bestText);
     svg.appendChild(bestLabel);
 
     container.innerHTML = "";
@@ -2496,8 +2670,7 @@
       return;
     }
 
-    const width = 1100;
-    const height = 420;
+    const { width, height } = trendDimensions(container);
     const padding = { left: 78, right: 30, top: 28, bottom: 58 };
     const plotWidth = width - padding.left - padding.right;
     const plotHeight = height - padding.top - padding.bottom;
@@ -2637,8 +2810,7 @@
       return;
     }
 
-    const width = 1100;
-    const height = 420;
+    const { width, height } = trendDimensions(container);
     const padding = { left: 96, right: 34, top: 28, bottom: 58 };
     const axisLabelColor = themeColor("--chart-axis-text", "#a9949b");
     const plotWidth = width - padding.left - padding.right;
@@ -2791,7 +2963,7 @@
   }
 
   function renderDashboard(state) {
-    const normalized = normalizeDashboardState(state || sampleState);
+    const normalized = normalizeDashboardState(state);
     document.title = normalized.title || "Optimization Dashboard";
     const heroMeta = document.getElementById("dashboard-meta");
     const modePill = document.getElementById("run-mode-pill");
@@ -2799,14 +2971,22 @@
     const taskType = normalized.task_type || "opt";
     const sourceName = normalized.meta?.source_name || normalized.source_name || "N/A";
     const taskName = normalized.meta?.task_name || normalized.task_name || "N/A";
+    document.getElementById("dashboard-title").textContent =
+      { sweep: "参数扫描看板", val: "验证看板", opt: "仿真优化看板" }[taskType] || "仿真看板";
+    document.getElementById("parameter-note").textContent =
+      taskType === "opt" ? (isTerminal(normalized) ? "最近一次与搜索范围" : "当前值与搜索范围") : "当前值与参数范围";
+    document.querySelector(".param-legend").hidden = taskType !== "opt";
+    document.querySelector(".main-grid").hidden = false;
     if (heroMeta) {
-      heroMeta.textContent = `源文件: ${sourceName} | task: ${taskName}`;
+      heroMeta.textContent = sourceName === "N/A" ? `任务 · ${taskName}` : `${sourceName} · ${taskName}`;
     }
     if (modePill) {
-      modePill.textContent = normalized.mode || "Static preview";
+      modePill.textContent = isTerminal(normalized) && normalized.mode === "实时监控"
+        ? "任务已结束" : (normalized.mode || "Static preview");
     }
     if (runSubtitle) {
       runSubtitle.textContent = normalized.subtitle || "";
+      runSubtitle.title = normalized.subtitle || "";
     }
     const trendTitle = document.getElementById("trend-panel-title");
     const trendNote = document.getElementById("trend-panel-note");
@@ -2824,7 +3004,7 @@
         ? (objectiveCount <= 1
           ? "实心点满足硬约束，空心点违反约束；曲线为 best feasible so far。"
           : "非支配解散点图。X/Y 轴对应当前配置的前两个 objective。")
-        : (taskType === "sweep" ? "按仿真顺序显示 band max S11 的 best-so-far 曲线。" : (taskType === "val" ? "按案例顺序显示 cost 的 best-so-far 曲线。" : "累计 best-so-far 曲线。"));
+        : (taskType === "sweep" ? "按仿真顺序显示带内最差 S11 的历史最优值。" : (taskType === "val" ? "按案例顺序显示 cost 的 best-so-far 曲线。" : "累计 best-so-far 曲线。"));
     }
     if (curvePanelTitle) {
       curvePanelTitle.textContent = taskType === "val" ? "案例 S 参数对比" : "关键 S 参数对比";
@@ -2835,9 +3015,13 @@
         : (taskType === "val" ? "展示当前最佳案例与最近一次案例的 S 参数曲线。" : "根据快照中可用的曲线自动收缩布局。");
     }
 
+    const readings = bandReadings(normalized);
+    renderOverviewStrip(normalized, readings);
     renderSummary(normalized);
+    renderSelection(normalized);
     renderParameterTable(normalized.parameters || []);
     renderCurveComparison(normalized);
+    renderFrequencyProbe(normalized, readings);
     renderChart(normalized);
     renderEvents(normalized);
     bindStopRequestButton(normalized);
@@ -2870,11 +3054,16 @@
     }
     const response = await fetch(`/api/state?${search.toString()}`, {
       cache: "no-store",
+      signal: AbortSignal.timeout(15000),
     });
     if (!response.ok) {
       throw new Error(`state request failed: ${response.status}`);
     }
-    return response.json();
+    const state = await response.json();
+    if (!isPlainObject(state) || !(state.status || state.runtime || state.s11Curves || state.metrics)) {
+      throw new Error("无法识别看板数据");
+    }
+    return state;
   }
 
   async function requestOptimizationStop(taskDir) {
@@ -2885,6 +3074,7 @@
     const response = await fetch(`/api/control/stop?${search.toString()}`, {
       method: "POST",
       cache: "no-store",
+      signal: AbortSignal.timeout(15000),
     });
     if (!response.ok) {
       throw new Error(`stop request failed: ${response.status}`);
@@ -2892,112 +3082,149 @@
     return response.json();
   }
 
+  function isTerminal(state) {
+    return Boolean(state?.runtime?.finished_at)
+      || ["Completed", "Failed", "Stopped"].includes(state?.status?.label);
+  }
+
+  let refreshLive = null;
+  let submittingStop = false;
+
+  function showMessage(id, message) {
+    const node = document.getElementById(id);
+    node.textContent = message;
+    node.hidden = !message;
+  }
+
   function bindStopRequestButton(state) {
     const button = document.querySelector("[data-stop-run-button='1']");
-    if (!button) {
-      return;
-    }
-
-    const runtime = state.runtime || {};
-    const taskDir = window.dashboardTaskDir || getTaskDirFromLocation();
-    const stopRequested = Boolean(state.control?.stop_requested);
-    button.disabled = stopRequested || Boolean(runtime.finished_at) || !taskDir;
+    if (!button) return;
+    const taskDir = window.dashboardTaskDir;
+    const canStop = taskDir && !isTerminal(state) && !state.control?.stop_requested
+      && state.status?.label === "Running";
+    button.disabled = !canStop || submittingStop;
+    if (isTerminal(state)) showMessage("stop-message", "");
 
     button.addEventListener("click", async () => {
-      if (!taskDir) {
-        return;
-      }
+      if (!canStop || submittingStop) return;
+      submittingStop = true;
+      showMessage("stop-message", "");
       button.disabled = true;
       const previousLabel = button.textContent;
-      button.textContent = "请求中...";
+      button.textContent = "请求中…";
       try {
-        await requestOptimizationStop(taskDir);
-        const refreshed = await fetchDashboardState({ taskDir });
-        window.dashboardSampleState = refreshed;
-        renderDashboard({
-          ...refreshed,
-          mode: "Live polling",
-          subtitle: `Watching ${taskDir}`,
-        });
+        const result = await requestOptimizationStop(taskDir);
+        if (!result.ok && !result.finished) throw new Error("未收到确认");
+        await refreshLive();
       } catch (error) {
-        button.textContent = previousLabel;
-        button.disabled = false;
+        if (!isTerminal(window.dashboardSampleState)) {
+          showMessage("stop-message", `终止请求失败，请检查服务后重试（${error.message}）`);
+        }
+      } finally {
+        submittingStop = false;
+        // A poll may have replaced the button while this request was in flight.
+        const current = document.querySelector("[data-stop-run-button='1']");
+        if (current === button) button.textContent = previousLabel;
+        const latest = window.dashboardSampleState;
+        if (current && !isTerminal(latest) && latest?.status?.label === "Running"
+            && !latest.control?.stop_requested) current.disabled = false;
       }
     });
   }
 
   function startLivePolling(taskDir) {
-    const modePill = document.getElementById("run-mode-pill");
-    const runSubtitle = document.getElementById("run-subtitle");
-    const stateUrl = `/api/state?task_dir=${encodeURIComponent(taskDir)}`;
     window.dashboardTaskDir = taskDir;
-
-    if (modePill) {
-      modePill.textContent = "Live polling";
-    }
-    if (runSubtitle) {
-      runSubtitle.textContent = `Watching ${taskDir}`;
-    }
-
-    const refresh = async () => {
+    showMessage("run-mode-pill", "实时监控");
+    showMessage("run-subtitle", taskDir);
+    let requested = 0;
+    let displayed = 0;
+    let closed = false;
+    let pollTimer;
+    let lastSuccess;
+    refreshLive = async () => {
+      if (closed) return;
+      const requestId = ++requested;
       try {
         const state = await fetchDashboardState({ taskDir });
+        // A delayed response cannot replace a newer snapshot or reopen a finished run.
+        if (closed || requestId <= displayed) return;
+        displayed = requestId;
         window.dashboardSampleState = state;
-        renderDashboard({
-          ...state,
-          mode: "Live polling",
-          subtitle: `Watching ${taskDir}`,
-        });
-      } catch (error) {
-        if (runSubtitle) {
-          runSubtitle.textContent = `Waiting for state file: ${stateUrl}`;
+        renderDashboard({ ...state, mode: "实时监控", subtitle: taskDir });
+        lastSuccess = new Date().toLocaleTimeString();
+        showMessage("load-message", "");
+        if (isTerminal(state)) {
+          closed = true;
+          window.clearInterval(pollTimer);
         }
+      } catch (error) {
+        if (closed || requestId <= displayed) return;
+        const notice = lastSuccess ? `上次更新 ${lastSuccess}` : "等待运行数据";
+        showMessage("load-message", `${notice}，读取失败，正在重试（${error.message}）`);
       }
     };
-
-    refresh();
-    window.setInterval(refresh, 2000);
+    pollTimer = window.setInterval(refreshLive, 2000);
+    refreshLive();
   }
 
   async function startStaticStateLoad(stateFile) {
-    const runSubtitle = document.getElementById("run-subtitle");
     window.dashboardTaskDir = "";
+    showMessage("run-mode-pill", "静态快照");
     try {
       const state = await fetchDashboardState({ stateFile });
       window.dashboardSampleState = state;
-      renderDashboard({
-        ...state,
-        mode: "Static JSON",
-        subtitle: `Loaded ${stateFile}`,
-      });
+      renderDashboard({ ...state, mode: "静态快照", subtitle: stateFile });
     } catch (error) {
-      if (runSubtitle) {
-        runSubtitle.textContent = `Failed to load static state: ${stateFile}`;
-      }
-      renderDashboard({
-        ...sampleState,
-        mode: "Static preview",
-        subtitle: `Static JSON load failed: ${stateFile}`,
-      });
+      showMessage("run-subtitle", `快照读取失败 · ${stateFile}（${error.message}）`);
+      document.getElementById("retry-load").hidden = false;
     }
   }
 
   window.renderOptimizationDashboard = renderDashboard;
-  window.dashboardSampleState = sampleState;
+  window.dashboardSampleState = null;
 
   document.addEventListener("DOMContentLoaded", () => {
     const externalState = window.__OPTIMIZER_DASHBOARD_STATE__ || window.dashboardState;
     const stateFile = getStateFileFromLocation();
     const taskDir = getTaskDirFromLocation();
     setupThemeToggle();
-    if (stateFile) {
-      startStaticStateLoad(stateFile);
+    document.getElementById("trend-actual").addEventListener("click", () => {
+      showEvaluations = !showEvaluations;
+      if (trendState) renderChart(trendState);
+    });
+    if (typeof ResizeObserver !== "undefined") {
+      const chart = document.getElementById("fitness-chart");
+      const grid = document.getElementById("curve-grid");
+      const observer = new ResizeObserver(() => {
+        if (trendState && chart.clientWidth && (chart.clientWidth !== trendWidth || grid.clientWidth !== curveWidth)) {
+          redrawCharts();
+        }
+      });
+      observer.observe(chart);
+      observer.observe(grid);
+    }
+    document.getElementById("retry-load").addEventListener("click", () => window.location.reload());
+    const detail = document.getElementById("parameter-detail");
+    detail.addEventListener("click", () => {
+      const expanded = detail.getAttribute("aria-expanded") !== "true";
+      detail.setAttribute("aria-expanded", String(expanded));
+      detail.textContent = expanded ? "精简列" : "显示全部列";
+      document.getElementById("param-table").classList.toggle("all-columns", expanded);
+    });
+    const offline = document.getElementById("dashboard-offline");
+    if (offline) {
+      const state = JSON.parse(offline.textContent);
+      window.dashboardTaskDir = "";
+      window.dashboardSampleState = state;
+      renderDashboard(state);
       return;
     }
-    if (taskDir) {
-      startLivePolling(taskDir);
-      return;
+    if (stateFile) return startStaticStateLoad(stateFile);
+    if (taskDir) return startLivePolling(taskDir);
+    if (externalState || new URLSearchParams(window.location.search).get("preview") === "1") {
+      const state = externalState || { ...sampleState, mode: "示例数据", subtitle: "仅供预览，无实际求解任务" };
+      window.dashboardSampleState = state;
+      renderDashboard(state);
     }
-    renderDashboard(externalState || sampleState);
   });
 })();
