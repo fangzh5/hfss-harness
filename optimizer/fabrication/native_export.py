@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import uuid
 
+from ..desktop_session import close_owned_desktop, start_owned_desktop
 from .cam_io import final_region, validate_operations, write_copper, write_drill
 from .cam_import import import_cam_package
 from .metallization import resolve_via_metallization
@@ -457,7 +458,7 @@ def export_native(source, design_name, *, mapping_path=None, temp_root, runs_roo
     if sha(target) != source_sha:
         raise RuntimeError("Protected source copy differs")
     manifest = {"status":"started", "source":str(source), "source_sha256":source_sha, "working":str(target),
-        "design":design_name, "mapping_sha256":mapping_sha, "solver_called":False, "cad_modified":False, "owned_desktop":True,
+        "design":design_name, "mapping_sha256":mapping_sha, "solver_called":False, "cad_modified":False, "owned_desktop":False,
         "non_graphical_requested":non_graphical}
     def persist():
         (out/"manifest.json").write_text(json.dumps(manifest,indent=2,ensure_ascii=False,allow_nan=False)+"\n",encoding="utf-8")
@@ -473,8 +474,9 @@ def export_native(source, design_name, *, mapping_path=None, temp_root, runs_roo
         previous_transport = settings.use_grpc_api
         settings.use_grpc_api = False
         transport_changed = True
-        desktop = Desktop(version=aedt_version,new_desktop=True,non_graphical=non_graphical,close_on_exit=False)
-        manifest.update(aedt_pid=desktop.aedt_process_id,pyaedt_version=pyaedt_version,aedt_version=str(desktop.odesktop.GetVersion()))
+        desktop, pid = start_owned_desktop(Desktop, version=aedt_version, non_graphical=non_graphical)
+        manifest.update(aedt_pid=pid, owned_desktop=True, pyaedt_version=pyaedt_version,
+                        aedt_version=str(desktop.odesktop.GetVersion()))
         manifest["non_graphical_actual"] = bool(desktop.odesktop.GetIsNonGraphical())
         if manifest["non_graphical_actual"] != non_graphical:
             raise RuntimeError("AEDT graphical mode differs from requested mode")
@@ -521,10 +523,7 @@ def export_native(source, design_name, *, mapping_path=None, temp_root, runs_roo
     finally:
         if desktop is not None:
             try:
-                if target.stem in desktop.project_list():
-                    desktop.odesktop.CloseProject(target.stem)
-                if desktop.release_desktop(close_projects=True,close_on_exit=True) is False:
-                    raise RuntimeError("Owned desktop failed to close")
+                close_owned_desktop(desktop, pid, target)
                 manifest["owned_desktop_closed"] = True
             except Exception as exc:
                 manifest.update(status="failed",cleanup_error=repr(exc),owned_desktop_closed=False)

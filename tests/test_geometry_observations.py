@@ -77,13 +77,11 @@ def test_invalid_native_cad_is_rejected(bbox, obj_type):
 
 
 @pytest.mark.parametrize("closed", [True, False])
-def test_sweep_honors_desktop_close_and_keeps_unconfirmed_workcopy(monkeypatch, closed):
+def test_sweep_honors_desktop_close_and_keeps_unconfirmed_workcopy(monkeypatch, closed, owned_desktop):
     adapter = HFSSAdapter({"close_desktop": True, "close_projects": True}, {"task_type": "sweep"})
     calls = []
-    adapter.app = SimpleNamespace(modeler=SimpleNamespace(fit_all=lambda: None),
-        close_desktop=lambda: calls.append("close") or closed)
-    adapter.work_project_path = "owned_work.aedt"
-    monkeypatch.setattr("optimizer.adapters.hfss_adapter.time.sleep", lambda seconds: None)
+    adapter.app = SimpleNamespace(modeler=SimpleNamespace(fit_all=lambda: None))
+    owned_desktop(adapter, calls, confirms_exit=closed)
     monkeypatch.setattr(adapter, "_clean_lock_files", lambda path: calls.append("locks"))
     monkeypatch.setattr(adapter, "_cleanup_temp_copy", lambda: calls.append("cleanup"))
     adapter.disconnect()
@@ -91,31 +89,24 @@ def test_sweep_honors_desktop_close_and_keeps_unconfirmed_workcopy(monkeypatch, 
 
 
 @pytest.mark.parametrize("close_projects", [True, False])
-def test_release_explicitly_preserves_desktop_when_requested(monkeypatch, close_projects):
+def test_release_explicitly_preserves_desktop_when_requested(monkeypatch, close_projects, owned_desktop):
     adapter = HFSSAdapter({"close_desktop": False, "close_projects": close_projects},
                           {"task_type": "sweep"})
     calls = []
-    def release(**kwargs):
-        calls.append(kwargs)
-        return True
-    adapter.app = SimpleNamespace(modeler=SimpleNamespace(fit_all=lambda: None), release_desktop=release)
-    adapter.work_project_path = "owned_work.aedt"
-    monkeypatch.setattr("optimizer.adapters.hfss_adapter.time.sleep", lambda seconds: None)
+    adapter.app = SimpleNamespace(modeler=SimpleNamespace(fit_all=lambda: None))
+    owned_desktop(adapter, calls)
     monkeypatch.setattr(adapter, "_clean_lock_files", lambda path: None)
     monkeypatch.setattr(adapter, "_cleanup_temp_copy", lambda: calls.append("cleanup"))
     adapter.disconnect()
-    expected = [{"close_projects": close_projects, "close_desktop": False}]
-    assert calls == (expected + ["cleanup"] if close_projects else expected)
+    assert calls == (["project", "detach", "cleanup"] if close_projects else ["detach"])
 
 
-def test_explicit_workcopy_retention_still_closes_owned_desktop(monkeypatch):
+def test_explicit_workcopy_retention_still_closes_owned_desktop(monkeypatch, owned_desktop):
     adapter = HFSSAdapter({"close_desktop": True, "close_projects": True},
                           {"task_type": "sweep", "keep_working_copy": True})
     calls = []
-    adapter.app = SimpleNamespace(modeler=SimpleNamespace(fit_all=lambda: None),
-        close_desktop=lambda: calls.append("close") or True)
-    adapter.work_project_path = "owned_work.aedt"
-    monkeypatch.setattr("optimizer.adapters.hfss_adapter.time.sleep", lambda seconds: None)
+    adapter.app = SimpleNamespace(modeler=SimpleNamespace(fit_all=lambda: None))
+    owned_desktop(adapter, calls)
     monkeypatch.setattr(adapter, "_clean_lock_files", lambda path: calls.append("locks"))
     monkeypatch.setattr(adapter, "_cleanup_temp_copy", lambda: calls.append("cleanup"))
     adapter.disconnect()

@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import uuid
 
+from .desktop_session import close_owned_desktop, start_owned_desktop
 from .provenance import file_sha256
 
 
@@ -99,9 +100,8 @@ def inspect_project(source, *, design_name=None, setup=None, sweep=None, temp_ro
             settings.use_grpc_api = False
             _desktop_factory = Desktop
             result["pyaedt_version"] = version("pyaedt")
-        desktop = _desktop_factory(version=aedt_version, new_desktop=True,
-                                   non_graphical=True, close_on_exit=False)
-        result.update(owned_pid=desktop.aedt_process_id, aedt_version=str(desktop.odesktop.GetVersion()))
+        desktop, pid = start_owned_desktop(_desktop_factory, version=aedt_version, non_graphical=True)
+        result.update(owned_pid=pid, aedt_version=str(desktop.odesktop.GetVersion()))
         if not desktop.odesktop.GetIsNonGraphical():
             raise RuntimeError("Inspection requires a non-graphical owned session")
         desktop.odesktop.OpenProject(str(target))
@@ -130,10 +130,7 @@ def inspect_project(source, *, design_name=None, setup=None, sweep=None, temp_ro
     finally:
         if desktop is not None:
             try:
-                if target.stem in desktop.project_list():
-                    desktop.odesktop.CloseProject(target.stem)
-                if desktop.release_desktop(close_projects=True, close_on_exit=True) is not True:
-                    raise RuntimeError("Owned AEDT session closure was not confirmed")
+                close_owned_desktop(desktop, pid, target)
                 result["owned_desktop_closed"] = True
             except Exception as exc:
                 result.update(status="failed", close_error=repr(exc), owned_desktop_closed=False)

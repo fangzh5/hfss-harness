@@ -95,6 +95,39 @@ def run(args):
     desktop = None
     project = None
     projects_before = set()
+    opened_here = False
+
+    def verify_working_project(handle):
+        if not handle or handle.GetName() != working.stem:
+            raise RuntimeError("Working project name could not be verified")
+        if (Path(handle.GetPath()) / (handle.GetName() + ".aedt")).resolve() != working:
+            raise RuntimeError("Working project path could not be verified")
+        if desktop.aedt_process_id != manifest["process_id"]:
+            raise RuntimeError("AEDT desktop changed during via creation")
+
+    def open_working_project():
+        nonlocal project, opened_here
+        if working.stem in desktop.project_list():
+            raise RuntimeError("Unique working project already open")
+        project = desktop.odesktop.OpenProject(str(working))
+        verify_working_project(project)
+        opened_here = True
+        if args.design not in list(desktop.design_list(working.stem)):
+            raise RuntimeError("Working design could not be verified")
+        return desktop.active_design(project, name=args.design)
+
+    def close_working_project():
+        nonlocal opened_here
+        if not opened_here:
+            return
+        # A name in the desktop inventory alone never proves ownership.
+        # Consume the claim before attempting closure, even on failure.
+        opened_here = False
+        verify_working_project(project)
+        closed = desktop.odesktop.CloseProject(working.stem)
+        if closed is False or working.stem in desktop.project_list():
+            raise RuntimeError("AEDT did not confirm working project closure")
+
     try:
         desktop = Desktop(version=args.aedt_version, non_graphical=False,
                           new_desktop=args.aedt_process_id is None, close_on_exit=False,
@@ -103,13 +136,10 @@ def run(args):
             raise RuntimeError("Attached AEDT process differs from explicit requested PID")
         manifest.update(process_id=desktop.aedt_process_id, borrowed_session=args.aedt_process_id is not None)
         projects_before = set(desktop.project_list())
+        persist()
         if working.stem in projects_before:
             raise RuntimeError("Unique working project already open")
-        persist()
-        project = desktop.odesktop.OpenProject(str(working))
-        if not project or project.GetName() != working.stem or args.design not in list(desktop.design_list(project.GetName())):
-            raise RuntimeError("Working project/design identity could not be verified")
-        design = desktop.active_design(project, name=args.design)
+        design = open_working_project()
         backend = NativeViaBackend(project, design, source=source, working=working, temp_root=temp_root)
         backend.assert_isolated_workspace()
         manifest["variables_before"] = backend.variables()
@@ -157,9 +187,8 @@ def run(args):
         if backend.save() is False:
             raise RuntimeError("Final work-model save failed")
         # Reopen the saved WORK project; the original borrowed GUI is independent.
-        desktop.odesktop.CloseProject(project.GetName())
-        project = desktop.odesktop.OpenProject(str(working))
-        design = desktop.active_design(project, name=args.design)
+        close_working_project()
+        design = open_working_project()
         backend = NativeViaBackend(project, design, source=source, working=working, temp_root=temp_root)
         backend.assert_isolated_workspace()
         if backend.variables() != variables or snapshot_differences(result["protected_before"], backend.snapshot(result["protected_before"])):
@@ -176,17 +205,13 @@ def run(args):
         saved_sha = hashlib.sha256(final_data).hexdigest()
         if hashlib.sha256(snapshot.read_bytes()).hexdigest() != saved_sha:
             raise RuntimeError("Exported model bytes differ from verified work model")
-        manifest.update(status="passed_geometry", result=result, parameter_checks=parameter_checks,
+        manifest.update(result=result, parameter_checks=parameter_checks,
                         reopened_observations=reopened, variables_after=backend.variables(),
                         snapshot=str(snapshot), snapshot_sha256=saved_sha, source_unchanged=True,
-                        session_left_open=True, working_project_left_open=not args.close_project)
+                        session_left_open=True, working_project_left_open=True)
         emit("saved_model_reopen_passed", snapshot=str(snapshot), sha256=saved_sha)
         persist()
         desktop.odesktop.RestoreWindow()
-        print(json.dumps({"status": manifest["status"], "count": len(plan.names), "working": str(working),
-                          "snapshot": str(snapshot), "csv": str(out / "via_positions.csv"),
-                          "process_id": desktop.aedt_process_id, "source_unchanged": True}, indent=2), flush=True)
-        return manifest
     except Exception as exc:
         manifest.update(status="failed", error=str(exc), source_unchanged=hashlib.sha256(source.read_bytes()).hexdigest() == source_sha)
         emit("via_run_failed", reason=str(exc))
@@ -194,12 +219,36 @@ def run(args):
         raise
     finally:
         if desktop is not None:
-            if args.close_project and working.stem in desktop.project_list():
-                desktop.odesktop.CloseProject(working.stem)
-                manifest["working_project_closed_without_additional_save"] = working.stem not in desktop.project_list()
-                manifest["other_project_names_unchanged"] = set(desktop.project_list()) == projects_before
+            pending_error = sys.exc_info()[0] is not None
+            cleanup_errors = []
+            try:
+                if args.close_project and opened_here:
+                    manifest["working_project_closed_without_additional_save"] = False
+                    close_working_project()
+                    manifest.update(working_project_closed_without_additional_save=True,
+                                    working_project_left_open=False,
+                                    other_project_names_unchanged=set(desktop.project_list()) == projects_before)
+            except Exception as exc:
+                cleanup_errors.append(str(exc))
+            try:
+                if desktop.release_desktop(close_projects=False, close_on_exit=False) is not True:
+                    cleanup_errors.append("AEDT did not confirm desktop release")
+            except Exception as exc:
+                cleanup_errors.append(str(exc))
+            if cleanup_errors:
+                manifest.update(status="failed", cleanup_errors=cleanup_errors)
+                emit("via_cleanup_failed", reasons=cleanup_errors)
                 persist()
-            desktop.release_desktop(close_projects=False, close_on_exit=False)
+                if not pending_error:
+                    raise RuntimeError("Via cleanup failed: " + ", ".join(cleanup_errors))
+            else:
+                persist()
+    manifest["status"] = "passed_geometry"
+    persist()
+    print(json.dumps({"status": manifest["status"], "count": len(plan.names), "working": str(working),
+                      "snapshot": str(snapshot), "csv": str(out / "via_positions.csv"),
+                      "process_id": manifest["process_id"], "source_unchanged": True}, indent=2), flush=True)
+    return manifest
 
 
 def main(argv=None):

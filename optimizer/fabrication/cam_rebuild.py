@@ -15,6 +15,7 @@ import shutil
 import uuid
 
 from .cam_import import import_cam_package
+from ..desktop_session import close_owned_desktop, start_owned_desktop, close_owned_project
 from .cam_io import final_region
 from .stackup import LayerStack, MissingInputsError, load_stackup
 
@@ -318,7 +319,7 @@ def rebuild_package(package, *, temp_root, runs_root, aedt_version, non_graphica
     work.mkdir(parents=True, exist_ok=False)
     out.mkdir(parents=True, exist_ok=False)
     target = work / (name + ".aedt")
-    manifest = {"status": "started", "package": str(package), "working": str(target), "owned_desktop": True,
+    manifest = {"status": "started", "package": str(package), "working": str(target), "owned_desktop": False,
         "solver_called": False, "non_graphical_requested": non_graphical, "purpose": "geometry/material verification; no EM recipe or EM equivalence claim",
         "metallization_model": "zero-thickness ideal PEC walls; no finite plating thickness/loss inferred",
         "stackup_sha256": stack_sha, "file_hashes": plan["file_hashes"]}
@@ -335,8 +336,9 @@ def rebuild_package(package, *, temp_root, runs_root, aedt_version, non_graphica
         previous_transport = settings.use_grpc_api
         settings.use_grpc_api = False
         transport_changed = True
-        desktop = Desktop(version=aedt_version, new_desktop=True, non_graphical=non_graphical, close_on_exit=False)
-        manifest.update(aedt_pid=desktop.aedt_process_id, pyaedt_version=pyaedt_version, aedt_version=str(desktop.odesktop.GetVersion()))
+        desktop, pid = start_owned_desktop(Desktop, version=aedt_version, non_graphical=non_graphical)
+        manifest.update(aedt_pid=pid, owned_desktop=True, pyaedt_version=pyaedt_version,
+                        aedt_version=str(desktop.odesktop.GetVersion()))
         manifest["non_graphical_actual"] = bool(desktop.odesktop.GetIsNonGraphical())
         if manifest["non_graphical_actual"] != non_graphical:
             raise RuntimeError("AEDT graphical mode differs from requested mode")
@@ -361,7 +363,7 @@ def rebuild_package(package, *, temp_root, runs_root, aedt_version, non_graphica
         if project.Save() is False or not target.is_file() or target.stat().st_size == 0:
             raise RuntimeError("Native project save failed")
         saved_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-        desktop.odesktop.CloseProject(target.stem)
+        close_owned_project(desktop, pid, target)
         desktop.odesktop.OpenProject(str(target))
         project = desktop.odesktop.SetActiveProject(target.stem)
         design = project.SetActiveDesign("cam_geometry")
@@ -388,10 +390,7 @@ def rebuild_package(package, *, temp_root, runs_root, aedt_version, non_graphica
     finally:
         if desktop is not None:
             try:
-                if target.stem in desktop.project_list():
-                    desktop.odesktop.CloseProject(target.stem)
-                if desktop.release_desktop(close_projects=True, close_on_exit=True) is False:
-                    raise RuntimeError("Owned desktop did not close")
+                close_owned_desktop(desktop, pid, target)
                 manifest["owned_desktop_closed"] = True
             except Exception as exc:
                 manifest.update(status="failed", cleanup_error=repr(exc), owned_desktop_closed=False)

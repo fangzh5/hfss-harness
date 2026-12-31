@@ -9,6 +9,11 @@ import itertools
 
 import numpy as np
 
+try:
+    from ..results import TraceData, band_frequencies, frequency_band_mask
+except ImportError:  # direct CLI script
+    from results import TraceData, band_frequencies, frequency_band_mask
+
 
 def build_step_sweep_values(start: float, stop: float, step: float, digits: int | None = None) -> list[float]:
     """Build an inclusive rounded sweep grid."""
@@ -86,11 +91,14 @@ def summarize_sparameter_band(
     if freq_array.size == 0 or s11_array.size == 0:
         raise ValueError("freqs and s11 must be non-empty")
 
-    mask = (freq_array >= float(freq_band[0])) & (freq_array <= float(freq_band[1]))
+    TraceData("S11", freq_array, s11_array)
+    if s12_array is not None:
+        TraceData("S12", freq_array, s12_array)
+    mask = frequency_band_mask(freq_array, freq_band)
     if not np.any(mask):
         raise ValueError("no frequency points fall inside the requested band")
 
-    band_freqs = freq_array[mask]
+    band_freqs = band_frequencies(freq_array, mask, freq_band)
     band_s11 = s11_array[mask]
     band_s12 = s12_array[mask] if s12_array is not None else None
 

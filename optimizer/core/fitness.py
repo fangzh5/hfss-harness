@@ -6,9 +6,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 try:
-    from ..results import frequency_to_ghz, TraceData
+    from ..results import TraceData, band_frequencies, frequency_band_mask, frequency_to_ghz
 except ImportError:  # pragma: no cover - historical script import path
-    from results import frequency_to_ghz, TraceData
+    from results import TraceData, band_frequencies, frequency_band_mask, frequency_to_ghz
 
 
 @dataclass
@@ -476,6 +476,37 @@ class FitnessCalculator:
                 thresholds[edge_mask] = threshold
         return thresholds
 
+    def evaluation_target(self) -> dict:
+        """Use the active stage for charts and reports, including profile overrides."""
+        stage = self.active_stage
+        return {
+            "freq_band": list(stage.freq_band), "s11_threshold": stage.s11_target,
+            "s11_profile": stage.s11_profile or self.multi_objective_config.get("s11_profile"),
+            "s12_threshold": stage.s12_target, "s21_threshold": stage.s12_target,
+            "gain_min": stage.gain_target, "bandwidth_target": stage.bandwidth_target,
+        }
+
+    def summarize_s11_band(self, freqs, s11) -> Optional[dict]:
+        """Describe sampled S11 upper limits only, using the active scoring grid."""
+        stage = self.active_stage
+        if stage.s11_target is None:
+            return None
+        axis = self._normalize_frequency(freqs)
+        values = np.asarray(s11, dtype=float)
+        if axis.ndim != 1 or values.shape != axis.shape:
+            return None
+        mask = frequency_band_mask(axis, stage.freq_band)
+        if not np.any(mask) or not np.isfinite(values[mask]).all():
+            return None
+        in_band = band_frequencies(axis, mask, stage.freq_band)
+        margins = self._s11_threshold_array(stage, in_band) - values[mask]
+        if not np.isfinite(margins).all():
+            return None
+        index = int(np.argmin(margins))
+        return {"samples": int(in_band.size), "passed": int(np.count_nonzero(margins >= 0)),
+                "worst_db": float(values[mask].max()), "margin_db": float(margins[index]),
+                "limiting_ghz": float(in_band[index])}
+
     def _lower_s11_summary(
         self,
         stage: FitnessStage,
@@ -507,7 +538,7 @@ class FitnessCalculator:
             start, stop = band["freq_band"]
             threshold = float(band["threshold"])
             strict = bool(band.get("strict", False))
-            mask = (f_ghz >= start) & (f_ghz <= stop)
+            mask = frequency_band_mask(f_ghz, (start, stop))
             if not np.any(mask):
                 missing_bands += 1
                 feasible = False
@@ -618,12 +649,18 @@ class FitnessCalculator:
                 TraceData("isolation", freqs, isolation)
             axis = trace.frequencies_ghz
             tolerance = float(self.fitness_config.get("frequency_tolerance_ghz", 1e-8))
+            if not np.isfinite(tolerance) or tolerance < 0:
+                return "Frequency tolerance must be finite and nonnegative"
             bands = [self.active_stage.freq_band] + [
                 band["freq_band"] for band in self.active_stage.s11_lower_bands]
             for low, high in bands:
                 if axis[0] > low + tolerance or axis[-1] < high - tolerance:
                     return f"Frequency axis does not cover required band {low:g}-{high:g} GHz"
+                if not np.any(frequency_band_mask(axis, (low, high))):
+                    return f"No samples inside required band {low:g}-{high:g} GHz"
             max_gap = self.fitness_config.get("max_frequency_gap_ghz")
+            if max_gap is not None and (not np.isfinite(float(max_gap)) or float(max_gap) <= 0):
+                return "Maximum frequency gap must be positive and finite"
             if max_gap is not None and np.any(np.diff(axis) > float(max_gap) + tolerance):
                 return "Frequency sampling exceeds configured maximum gap"
             profile = self.active_stage.s11_profile or {}
@@ -698,19 +735,9 @@ class FitnessCalculator:
         if error:
             return self._invalid_result(error, extra_metrics, freqs=freqs, s11=s11)
         f_ghz = self._normalize_frequency(freqs)
-        mask = (f_ghz >= stage.freq_band[0]) & (f_ghz <= stage.freq_band[1])
+        mask = frequency_band_mask(f_ghz, stage.freq_band)
 
-        if not np.any(mask):
-            return FitnessResult(
-                cost=9999.0,
-                target_met=False,
-                stage_met=False,
-                stage_index=self.stage_index,
-                stage_name=stage.name,
-                extra_metrics=extra_metrics,
-            )
-
-        band_freqs = f_ghz[mask]
+        band_freqs = band_frequencies(f_ghz, mask, stage.freq_band)
         band_s11 = np.asarray(s11, dtype=float)[mask]
         s11_max = float(np.max(band_s11))
         gain_min = self._band_peak_gain(extra_metrics) if stage.gain_target is not None else None
@@ -770,7 +797,7 @@ class FitnessCalculator:
         """Build the constraint scalar used by Pareto ranking."""
         extra_metrics = extra_metrics or {}
         f_ghz = self._normalize_frequency(freqs)
-        band_mask = (f_ghz >= stage.freq_band[0]) & (f_ghz <= stage.freq_band[1])
+        band_mask = frequency_band_mask(f_ghz, stage.freq_band)
         if not np.any(band_mask):
             return 9999.0, {
                 "s11_violation": 9999.0,
@@ -979,21 +1006,9 @@ class FitnessCalculator:
         if error:
             return self._invalid_result(error, extra_metrics, freqs=freqs, s11=s11)
         f_ghz = self._normalize_frequency(freqs)
-        mask = (f_ghz >= stage.freq_band[0]) & (f_ghz <= stage.freq_band[1])
+        mask = frequency_band_mask(f_ghz, stage.freq_band)
 
-        if not np.any(mask):
-            return FitnessResult(
-                cost=9999.0,
-                target_met=False,
-                stage_met=False,
-                stage_index=self.stage_index,
-                stage_name=stage.name,
-                extra_metrics=extra_metrics,
-                objectives=[9999.0 for _ in self.multi_objective_config.get("objectives", [])],
-                constraint_violation=9999.0,
-            )
-
-        band_freqs = f_ghz[mask]
+        band_freqs = band_frequencies(f_ghz, mask, stage.freq_band)
         band_s11 = np.asarray(s11, dtype=float)[mask]
         band_s12 = np.asarray(gain, dtype=float)[mask] if gain is not None else None
         s11_max = float(np.max(band_s11))
@@ -1071,19 +1086,9 @@ class FitnessCalculator:
         if error:
             return self._invalid_result(error, extra_metrics, freqs=freqs, s11=s11)
         f_ghz = self._normalize_frequency(freqs)
-        mask = (f_ghz >= stage.freq_band[0]) & (f_ghz <= stage.freq_band[1])
+        mask = frequency_band_mask(f_ghz, stage.freq_band)
 
-        if not np.any(mask):
-            return FitnessResult(
-                cost=9999.0,
-                target_met=False,
-                stage_met=False,
-                stage_index=self.stage_index,
-                stage_name=stage.name,
-                extra_metrics=extra_metrics,
-            )
-
-        band_freqs = f_ghz[mask]
+        band_freqs = band_frequencies(f_ghz, mask, stage.freq_band)
         band_s11 = np.asarray(s11, dtype=float)[mask]
         band_s21 = np.asarray(s21, dtype=float)[mask]
 
@@ -1212,7 +1217,7 @@ class FitnessCalculator:
         f_ghz = self._normalize_frequency(np.asarray(freqs, dtype=float))
         s11_values = np.asarray(s11, dtype=float)
         s12_values = np.asarray(s12, dtype=float) if s12 is not None else None
-        band_mask = (f_ghz >= stage.freq_band[0]) & (f_ghz <= stage.freq_band[1])
+        band_mask = frequency_band_mask(f_ghz, stage.freq_band)
         if not np.any(band_mask):
             empty_segment = {
                 "start": None,
@@ -1240,7 +1245,7 @@ class FitnessCalculator:
                 segment=empty_segment,
             )
 
-        band_freqs = f_ghz[band_mask]
+        band_freqs = band_frequencies(f_ghz, band_mask, stage.freq_band)
         band_s11 = s11_values[band_mask]
         band_s12 = s12_values[band_mask] if s12_values is not None else None
         thresholds = self._s11_threshold_array(stage, band_freqs)
@@ -1390,7 +1395,7 @@ class FitnessCalculator:
         """Preserve the previous cost behavior for legacy configs."""
         extra_metrics = extra_metrics or {}
         f_ghz = self._normalize_frequency(freqs)
-        band_mask = (f_ghz >= stage.freq_band[0]) & (f_ghz <= stage.freq_band[1])
+        band_mask = frequency_band_mask(f_ghz, stage.freq_band)
         if not np.any(band_mask):
             components = {
                 "violation_cost": 9999.0,
@@ -1545,11 +1550,11 @@ class FitnessCalculator:
         extra_metrics = extra_metrics or {}
         adaptive_scales = adaptive_scales_override or self.adaptive_scales
         f_ghz = self._normalize_frequency(freqs)
-        band_mask = (f_ghz >= stage.freq_band[0]) & (f_ghz <= stage.freq_band[1])
+        band_mask = frequency_band_mask(f_ghz, stage.freq_band)
         if not np.any(band_mask):
             return self._legacy_cost(stage, freqs, s11, bandwidth, s21, gain_min, extra_metrics=extra_metrics)
 
-        band_freqs = f_ghz[band_mask]
+        band_freqs = band_frequencies(f_ghz, band_mask, stage.freq_band)
         band_s11 = np.asarray(s11, dtype=float)[band_mask]
         band_s21 = np.asarray(s21, dtype=float)[band_mask] if s21 is not None else None
         thresholds = self._s11_threshold_array(stage, band_freqs)
@@ -1760,7 +1765,7 @@ class FitnessCalculator:
             return False
         f_ghz = self._normalize_frequency(np.asarray(freqs, dtype=float))
         values = np.asarray(s11, dtype=float)
-        band_mask = (f_ghz >= stage.freq_band[0]) & (f_ghz <= stage.freq_band[1])
+        band_mask = frequency_band_mask(f_ghz, stage.freq_band)
         if not np.any(band_mask):
             return False
         thresholds = self._s11_threshold_array(stage, f_ghz[band_mask])

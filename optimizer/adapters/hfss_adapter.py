@@ -20,13 +20,15 @@ from typing import Tuple, Optional, Iterable, Any
 try:
     from .base import SimulatorAdapter
     from ..task_config import normalize_task_type, resolve_evaluation_mode
-    from ..results import TraceData, ResultBundle, frequency_to_ghz
+    from ..results import TraceData, ResultBundle, frequency_band_mask, frequency_to_ghz
     from ..provenance import file_sha256
+    from ..desktop_session import process_ids, owns_new_desktop
 except ImportError:  # pragma: no cover
     from adapters.base import SimulatorAdapter
     from task_config import normalize_task_type, resolve_evaluation_mode
-    from results import TraceData, ResultBundle, frequency_to_ghz
+    from results import TraceData, ResultBundle, frequency_band_mask, frequency_to_ghz
     from provenance import file_sha256
+    from desktop_session import process_ids, owns_new_desktop
 
 
 class HFSSAdapter(SimulatorAdapter):
@@ -52,6 +54,17 @@ class HFSSAdapter(SimulatorAdapter):
             raise ValueError("Optimization and sweep tasks must solve a protected work copy")
         self.config = dict(config)
         self.config["skip_simulation"] = self.evaluation_mode == "existing_results"
+        # Some older task files used JSON 0/1. Never treat strings such as
+        # "false" as authorization to close a desktop or remove a lock.
+        for key in ("new_desktop", "close_projects", "close_desktop", "remove_lock"):
+            value = self.config.get(key, key == "new_desktop")
+            if type(value) not in (int, bool) or value not in (0, 1):
+                raise ValueError(f"simulator.hfss.{key} must be boolean")
+            self.config[key] = bool(value)
+        self._owns_desktop = False
+        self._desktop_pid = None
+        self._verified_identity = None
+        self._previous_transport = None
         self.task_name = task_name or "task"
         self.app = None
         self.work_project_path = None
@@ -176,20 +189,18 @@ class HFSSAdapter(SimulatorAdapter):
             return False
 
         expected_band = self.config.get('expected_freq_band')
-        if not expected_band:
+        if expected_band is None:
             return True
 
         try:
-            start, stop = float(expected_band[0]), float(expected_band[1])
-        except Exception:
+            start, stop = map(float, expected_band)
+            values = frequency_to_ghz(freqs, "GHz")
+            in_band = values[frequency_band_mask(values, (start, stop))]
+            min_points = int(self.config.get('min_band_points', 2))
+        except (TypeError, ValueError, OverflowError):
             return False
-
-        values = np.asarray(freqs, dtype=float)
-        if values.ndim != 1 or values.size == 0 or not np.all(np.isfinite(values)):
+        if min_points < 1:
             return False
-
-        in_band = values[(values >= start - 1e-9) & (values <= stop + 1e-9)]
-        min_points = int(self.config.get('min_band_points', 2))
         if start == stop:
             min_points = 1
         if values[0] > start + 1e-8 or values[-1] < stop - 1e-8:
@@ -305,6 +316,7 @@ class HFSSAdapter(SimulatorAdapter):
         snapshot = {}
         write_attempted = False
         try:
+            self._check_connected_identity()
             # Read everything before any write, including units for named val/sweep updates.
             snapshot = {name: self._read_parameter_expression(name) for name in values}
             for name, expression in snapshot.items():
@@ -433,26 +445,53 @@ class HFSSAdapter(SimulatorAdapter):
         return ordered
 
     def _clean_lock_files(self, project_path: str):
-        """清理项目目录下的锁文件"""
-        project_dir = os.path.dirname(project_path)
-        if not os.path.exists(project_dir):
+        """Only the exact lock of the confirmed-closed work copy is ours."""
+        if not self.work_project_path or not self._owns_desktop:
             return
+        path = Path(project_path).resolve()
+        if path != Path(self.work_project_path).resolve() or path == Path(self.original_project_path).resolve():
+            return
+        lock = Path(str(path) + ".lock")
+        if lock.is_file() and not lock.is_symlink():
+            self._remove_path_with_retry(lock)
 
-        project_name = Path(project_path).stem
-        for filename in os.listdir(project_dir):
-            if filename.startswith(project_name) and filename.endswith('.aedt.lock'):
-                lock_path = os.path.join(project_dir, filename)
-                try:
-                    os.remove(lock_path)
-                    print(f"Cleaned lock file: {lock_path}")
-                except Exception as e:
-                    print(f"Failed to clean lock file: {lock_path}, {e}")
+    _process_ids = staticmethod(process_ids)
+
+    def _read_identity(self):
+        # PyAEDT exposes project_file; older wrappers use project for the path.
+        project = getattr(self.app, "project_file", None) or getattr(self.app, "project", None)
+        design = getattr(self.app, "design_name", None)
+        if not isinstance(project, (str, os.PathLike)) or not project or not isinstance(design, str) or not design:
+            raise RuntimeError("Could not verify the connected AEDT project and design")
+        actual = (Path(project).resolve(), design)
+        expected = self.config.get("design_name")
+        if actual[0] != Path(self.work_project_path).resolve() or (expected and design != expected):
+            raise RuntimeError(f"Connected AEDT project/design differs from the requested model: {actual}")
+        if self._desktop_pid is not None and self.app.desktop_class.aedt_process_id != self._desktop_pid:
+            raise RuntimeError("Connected AEDT desktop changed")
+        # Design.design_name is cached in PyAEDT. When the native handles
+        # exist, check them too before assigning or saving.
+        project_handle = getattr(self.app, "oproject", None)
+        design_handle = getattr(self.app, "odesign", None)
+        if self._desktop_pid is not None and project_handle is not None and design_handle is not None:
+            native_path = Path(project_handle.GetPath()) / (project_handle.GetName() + ".aedt")
+            native_design = design_handle.GetName().split(";")[-1]
+            if (native_path.resolve(), native_design) != actual:
+                raise RuntimeError("Native AEDT project/design does not match the connected model")
+        return actual
+
+    def _check_connected_identity(self):
+        if self._verified_identity is not None and self._read_identity() != self._verified_identity:
+            raise RuntimeError("Connected AEDT project/design changed after connection")
 
     def connect(self) -> bool:
         """连接到HFSS项目"""
         if self._is_connected:
             return True
 
+        self._owns_desktop = False
+        self._desktop_pid = None
+        self._verified_identity = None
         skip_simulation = self.config.get('skip_simulation', False)
         if skip_simulation or self.use_original_project:
             self.work_project_path = self.original_project_path
@@ -471,7 +510,6 @@ class HFSSAdapter(SimulatorAdapter):
                 self.work_project_path = None
                 self._is_connected = False
                 return False
-            self._clean_lock_files(self.work_project_path)
 
         if not os.path.exists(self.work_project_path):
             print(f"Error: project file not found: {self.work_project_path}")
@@ -484,6 +522,7 @@ class HFSSAdapter(SimulatorAdapter):
             use_grpc_api = self.config.get('use_grpc_api')
             if use_grpc_api is not None:
                 from ansys.aedt.core import settings
+                self._previous_transport = (settings, settings.use_grpc_api)
                 settings.use_grpc_api = bool(use_grpc_api)
 
             print(f"Connecting to HFSS...")
@@ -492,21 +531,35 @@ class HFSSAdapter(SimulatorAdapter):
             if use_grpc_api is not None:
                 api_mode = "gRPC" if bool(use_grpc_api) else "COM"
                 print(f"  PyAEDT API: {api_mode}")
+            previous_pids = self._process_ids() if self.config["new_desktop"] else None
+            if self.config["new_desktop"] and previous_pids is None:
+                raise RuntimeError("Cannot verify AEDT process ownership before launch")
             self.app = Hfss(
                 project=self.work_project_path,
                 design=self.config.get('design_name', ''),
                 version=self.config.get('aedt_version', '2023.2'),
                 non_graphical=self.config.get('non_graphical', True),
                 new_desktop=self.config.get('new_desktop', True),
-                remove_lock=self.config.get('remove_lock', False),
+                # A new work file needs no lock override. Existing results may
+                # be in use and must never be unlocked through this adapter.
+                remove_lock=False,
                 close_on_exit=False
             )
+            desktop = getattr(self.app, "desktop_class", None)
+            pid = getattr(desktop, "aedt_process_id", None)
+            if type(pid) is not int or pid <= 0:
+                raise RuntimeError("Could not verify the AEDT desktop PID")
+            self._desktop_pid = pid
+            self._owns_desktop = owns_new_desktop(desktop, previous_pids, pid)
+            if self.config["new_desktop"] and not self._owns_desktop:
+                raise RuntimeError("Requested a new desktop but ownership could not be verified")
             if getattr(self.app, "valid_design", True) is not True:
                 raise RuntimeError(
                     "PyAEDT returned an invalid HFSS design handle "
                     f"for project={self.work_project_path!r}, "
                     f"design={self.config.get('design_name', '')!r}"
                 )
+            self._verified_identity = self._read_identity()
             self._is_connected = True
             print(f"Connected to HFSS project")
             return True
@@ -514,6 +567,9 @@ class HFSSAdapter(SimulatorAdapter):
         except Exception as e:
             print(f"Failed to connect to HFSS: {e}")
             self._is_connected = False
+            # A failed attach must never run disconnect's save/fit path.
+            if self._release_connection(failed=True) and not self.optimization_config.get("keep_working_copy"):
+                self._cleanup_temp_copy()
             return False
 
     def _copy_project_to_work_dir(self) -> str:
@@ -541,9 +597,12 @@ class HFSSAdapter(SimulatorAdapter):
         ):
             raise ValueError("AEDT work copy must be separate from the source project")
 
-        if os.path.exists(work_path):
+        if Path(work_path).resolve().parent != Path(work_dir).resolve():
+            raise ValueError("AEDT work file must be inside its assigned task work directory")
+        if any(os.path.lexists(path) for path in (work_path, work_path + ".lock",
+                                                 work_path + "results", Path(work_path).with_suffix(".pyaedt"))):
             raise FileExistsError(
-                f"Work copy already exists; use a fresh task directory: {work_path}")
+                f"Work copy or related artifacts already exist; use a fresh task directory: {work_path}")
 
         try:
             source_hash = file_sha256(self.original_project_path)
@@ -646,78 +705,103 @@ class HFSSAdapter(SimulatorAdapter):
             except Exception as e:
                 print(f"Failed to remove temporary dir: {parent}, {e}")
 
-    def disconnect(self):
-        """断开HFSS连接"""
-        skip_simulation = self.config.get('skip_simulation', False)
-        close_projects = bool(self.config.get('close_projects', 0))
-        close_desktop = bool(self.config.get('close_desktop', 0))
-        sweep_task = self._is_sweep_task()
-        closure_confirmed = False
-
-        if self.app:
-            optimization_finished = getattr(self, "_optimization_finished", False)
-            if not optimization_finished:
-                try:
-                    self.app.modeler.fit_all()
-                except Exception:
-                    pass
-
-            if not skip_simulation and not sweep_task and not optimization_finished:
-                try:
-                    self.app.save_project()
-                    print("Project saved")
-                except Exception as e:
-                    print(f"Failed to save project: {e}")
-
-            time.sleep(0.5)
-
-            try:
-                if close_desktop:
-                    if hasattr(self.app, 'close_desktop'):
-                        released = self.app.close_desktop()
-                    else:
-                        released = self.app.release_desktop(close_projects=True, close_desktop=True)
-                    closure_confirmed = released is True
-                    if released is False:
-                        raise RuntimeError("AEDT did not confirm desktop closure")
-                    print("Desktop closed")
-                else:
-                    # Design.release_desktop defaults close_desktop=True in PyAEDT 0.18.1.
-                    released = self.app.release_desktop(close_projects=close_projects, close_desktop=False)
-                    closure_confirmed = released is True and close_projects
-                    if released is False:
-                        raise RuntimeError("AEDT did not confirm desktop release")
-                    print("Desktop released")
-            except Exception as e:
-                print(f"Failed to release Desktop: {e}")
-                try:
-                    import gc
-                    del self.app
-                    gc.collect()
-                    print("Released resources by garbage collection")
-                except Exception:
-                    pass
-            finally:
-                self.app = None
-
-            if closure_confirmed:
-                if self.work_project_path and self.work_project_path != self.original_project_path:
-                    self._clean_lock_files(self.work_project_path)
-
+    def _release_connection(self, *, failed=False) -> bool:
+        """Release the handle without saving. Only confirmed owners may close."""
+        app = self.app
         try:
-            import gc
-            gc.collect()
-        except Exception:
-            pass
-        time.sleep(1.0)
+            if app is None:
+                return False
+            own = self._owns_desktop and self.config["new_desktop"]
+            close_desktop = own and (failed or self.config["close_desktop"])
+            close_projects = own and (close_desktop or self.config["close_projects"])
+            if self._desktop_pid is not None:
+                desktop = app.desktop_class
+                if getattr(desktop, "aedt_process_id", None) != self._desktop_pid:
+                    print("AEDT desktop identity changed; not closing any projects")
+                    return False
+                if close_projects:
+                    # A user may have opened a second project since we started.
+                    # Never send a blanket close in that situation.
+                    try:
+                        projects = desktop.project_list()
+                        if not isinstance(projects, (list, tuple)) or any(
+                            name != Path(self.work_project_path).stem for name in projects
+                        ):
+                            raise RuntimeError("another project is open or the inventory is unknown")
+                        if projects:
+                            expected = Path(self.work_project_path).resolve()
+                            path = getattr(app, "project_file", None) or getattr(app, "project", None)
+                            if not path or Path(path).resolve() != expected:
+                                raise RuntimeError("working project path has changed")
+                            native = getattr(app, "oproject", None)
+                            if native is not None:
+                                current = Path(native.GetPath()) / (str(native.GetName()) + ".aedt")
+                                if current.resolve() != expected:
+                                    raise RuntimeError("native working project path has changed")
+                        if projects and not close_desktop:
+                            # Desktop.release_desktop can report success even
+                            # when CloseProject failed. Check the inventory
+                            # while the connection is still usable.
+                            if (desktop.odesktop.CloseProject(projects[0]) is False
+                                    or desktop.project_list() != []):
+                                raise RuntimeError("project closure was not confirmed")
+                    except Exception as exc:
+                        print(f"Retaining AEDT desktop and projects: {exc}")
+                        close_projects = close_desktop = False
+                # PyAEDT 0.18's Design.release_desktop discards the underlying
+                # return value. Read it directly from Desktop instead.
+                released = desktop.release_desktop(close_projects=close_desktop, close_on_exit=close_desktop)
+                if close_desktop and released is True:
+                    remaining = self._process_ids()
+                    if remaining is None or self._desktop_pid in remaining:
+                        print("AEDT PID exit was not confirmed; preserving work files")
+                        return False
+            else:
+                # No PID means there is no proof of ownership, even if the
+                # constructor was asked to launch a fresh desktop.
+                released = app.release_desktop(close_projects=False, close_desktop=False)
+                return False
+            if released is not True:
+                print("AEDT release was not confirmed; preserving work files")
+                return False
+            return close_projects
+        except Exception as exc:
+            print(f"Failed to release Desktop: {exc}")
+            return False
+        finally:
+            self.app = None
+            self._is_connected = False
+            self._verified_identity = None
+            self._desktop_pid = None
+            if self._previous_transport is not None:
+                settings, previous = self._previous_transport
+                settings.use_grpc_api = previous
+                self._previous_transport = None
+
+    def disconnect(self):
+        """Never save the source or change the view of a borrowed session."""
+        skip_simulation = self.evaluation_mode == "existing_results"
+        if self.app is not None and not skip_simulation and not getattr(self, "_optimization_finished", False):
+            try:
+                self._check_connected_identity()
+                if self._owns_desktop:
+                    try:
+                        self.app.modeler.fit_all()
+                    except Exception:
+                        pass
+                if not self._is_sweep_task() and self.work_project_path != self.original_project_path:
+                    if self.app.save_project() is False:
+                        raise RuntimeError("AEDT did not confirm project save")
+            except Exception as exc:
+                print(f"Working project save skipped or failed: {exc}")
+
+        closure_confirmed = self._release_connection()
+        if closure_confirmed and self.work_project_path and self.work_project_path != self.original_project_path:
+            self._clean_lock_files(self.work_project_path)
         if closure_confirmed and not self.optimization_config.get("keep_working_copy", False):
             self._cleanup_temp_copy()
-        elif closure_confirmed and self.work_project_path:
-            print(f"Working copy retained by keep_working_copy: {self.work_project_path}")
-        elif self.work_project_path:
-            print(f"Working copy retained; project closure was not confirmed: {self.work_project_path}")
-
-        self._is_connected = False
+        elif self.work_project_path and not skip_simulation:
+            print(f"Working copy retained: {self.work_project_path}")
         print("Disconnected from HFSS")
 
     def set_parameter(
@@ -796,13 +880,15 @@ class HFSSAdapter(SimulatorAdapter):
         skip_simulation = self.config.get('skip_simulation', False)
 
         try:
+            self._check_connected_identity()
             if skip_simulation and (not self.source_project_sha256 or
                     file_sha256(self.original_project_path) != self.source_project_sha256):
                 raise RuntimeError("Existing-results source changed since connection")
             parameters = self.capture_current_parameter_state()
             self._result_context = {
                 "acquisition_id": uuid.uuid4().hex, "started_at_unix": time.time(),
-                "project": self.work_project_path, "design": self.config.get("design_name"),
+                "project": str(self._verified_identity[0]) if self._verified_identity else self.work_project_path,
+                "design": self._verified_identity[1] if self._verified_identity else self.config.get("design_name"),
                 "setup": setup_name, "sweep": self.config.get("sweep_name"),
                 "parameters": parameters, "evaluation_mode": self.evaluation_mode,
                 "solved_this_call": False,
@@ -901,7 +987,9 @@ class HFSSAdapter(SimulatorAdapter):
             return None, None
 
         values = None
-        for accessor in ('data_real', 'data_magnitude', 'data'):
+        # These traces are already evaluated as dB expressions. Magnitude
+        # would discard the sign of a negative return-loss trace.
+        for accessor in ('data_real', 'data'):
             candidate = getattr(solution, accessor, None)
             if candidate is None:
                 continue
@@ -917,10 +1005,15 @@ class HFSSAdapter(SimulatorAdapter):
             return None, None
 
         try:
-            unit = (getattr(solution, "units_sweeps", {}) or {}).get("Freq") or self.config.get("frequency_unit")
+            native_unit = (getattr(solution, "units_sweeps", {}) or {}).get("Freq")
+            declared_unit = self.config.get("frequency_unit")
+            if native_unit and declared_unit is not None and declared_unit != native_unit:
+                raise ValueError(f"Frequency unit mismatch: AEDT {native_unit!r}, config {declared_unit!r}")
+            unit = native_unit or declared_unit
             freqs = frequency_to_ghz(freqs, unit)
             trace = TraceData("solution", freqs, values)
             self._last_trace_source["frequency_unit_original"] = unit
+            self._last_trace_source["frequency_unit_origin"] = "aedt" if native_unit else "config"
             return trace.frequencies_ghz, trace.values
         except (ValueError, TypeError) as exc:
             print(f"Rejected solution series: {exc}")
@@ -1787,6 +1880,7 @@ class HFSSAdapter(SimulatorAdapter):
         try:
             if not self.app or self.best_params is None or self.last_result_bundle is None:
                 raise RuntimeError("Best export requires a verified solved result bundle")
+            self._check_connected_identity()
             if self.current_params is None or not np.array_equal(self.current_params, self.best_params):
                 raise RuntimeError("Current parameters do not match the verified export point")
             provenance = self.last_result_bundle.provenance

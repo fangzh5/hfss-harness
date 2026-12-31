@@ -62,8 +62,7 @@
       "close_projects": true,
       "close_desktop": true,
       "results": {
-        "s11": "dB(S(1,1))",
-        "freq_unit": "GHz"
+        "s11": "dB(S(1,1))"
       },
       "aedt_version": "2023.2",
       "use_grpc_api": false,

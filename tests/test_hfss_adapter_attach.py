@@ -31,6 +31,7 @@ class FakeHfss:
         self.new_desktop = new_desktop
         self.close_on_exit = close_on_exit
         self.aedt_process_id = aedt_process_id
+        self.desktop_class = types.SimpleNamespace(aedt_process_id=1234567, launched_by_pyaedt=True)
         self.remove_lock = remove_lock
         self.kwargs = kwargs
         self.project_name = Path(project).stem
@@ -48,6 +49,8 @@ class FakeHfss:
 
 
 def _install_fake_ansys(monkeypatch):
+    from optimizer.adapters.hfss_adapter import HFSSAdapter
+    monkeypatch.setattr(HFSSAdapter, "_process_ids", staticmethod(lambda: {100}))
     ansys_mod = types.ModuleType("ansys")
     aedt_mod = types.ModuleType("ansys.aedt")
     core_mod = types.ModuleType("ansys.aedt.core")

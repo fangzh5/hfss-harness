@@ -51,7 +51,13 @@ class Project:
         return self.design
 
 
+@pytest.fixture(autouse=True)
+def _isolate_desktop_pids(monkeypatch):
+    monkeypatch.setattr("optimizer.desktop_session.process_ids", lambda: {100})
+
+
 class Desktop:
+    launched_by_pyaedt = True
     aedt_process_id = 123
     def __init__(self, **kwargs):
         assert kwargs["new_desktop"] and kwargs["non_graphical"]
@@ -65,7 +71,11 @@ class Desktop:
         assert name == self.project.GetName()
         return self.project
     def project_list(self): return [self.project.GetName()] if self.project else []
-    def CloseProject(self, name): self.closed = True
+    def GetActiveProject(self): return self.project
+    def CloseProject(self, name):
+        assert name == self.project.GetName()
+        self.closed = True
+        self.project = None
     def release_desktop(self, **kwargs):
         assert kwargs == {"close_projects": True, "close_on_exit": True}
         return True
